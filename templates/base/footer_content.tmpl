@@ -4,12 +4,6 @@
 		{{if ShowFooterPoweredBy}}
 			<span>{{ctx.Locale.Tr "powered_by" "BranchSpire"}}</span>
 		{{end}}
-		{{if and .TemplateLoadTimes ShowFooterTemplateLoadTime}}
-			<span>
-				{{ctx.Locale.Tr "page"}}: <strong>{{LoadTimes .PageStartTime}}</strong>
-				{{ctx.Locale.Tr "template"}}{{if .TemplateName}} {{.TemplateName}}{{end}}: <strong>{{call .TemplateLoadTimes}}</strong>
-			</span>
-		{{end}}
 		{{if $.ViteModeIsDev}}<span class="ui basic label primary">ViteDevMode</span>{{end}}
 	</div>
 	<div class="right-links" role="group" aria-label="{{ctx.Locale.Tr "aria.footer.links"}}">

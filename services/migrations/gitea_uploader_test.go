@@ -163,6 +163,71 @@ func TestCreateReleases(t *testing.T) {
 	assert.Equal(t, "kept", sourceRelease.Assets[0].Name)
 }
 
+func TestUpsertReleases(t *testing.T) {
+	unittest.PrepareTestEnv(t)
+	ctx := t.Context()
+
+	doer := unittest.AssertExistsAndLoadBean(t, &user_model.User{ID: 1})
+	uploader := NewGiteaLocalUploader(ctx, doer, doer.Name, "repo1")
+	uploader.repo = unittest.AssertExistsAndLoadBean(t, &repo_model.Repository{ID: 1})
+	gitRepo, err := git.OpenRepository(ctx, uploader.repo)
+	require.NoError(t, err)
+	defer gitRepo.Close()
+	uploader.gitRepo = gitRepo
+
+	download := func(content string) func() (io.ReadCloser, error) {
+		return func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(content)), nil }
+	}
+	tagName := "v-upsert-test"
+	_, err = db.GetEngine(ctx).Where("repo_id = ? AND tag_name = ?", 1, tagName).Delete(&repo_model.Release{})
+	require.NoError(t, err)
+	require.NoError(t, uploader.CreateReleases(ctx, &base.Release{
+		TagName: tagName, Name: "first", Body: "first notes",
+		Assets: []*base.ReleaseAsset{
+			{Name: "stable", Size: new(0), DownloadCount: new(0), DownloadFunc: download("stable")},
+			{Name: "removed", Size: new(0), DownloadCount: new(0), DownloadFunc: download("removed")},
+		},
+	}))
+
+	rel := unittest.AssertExistsAndLoadBean(t, &repo_model.Release{RepoID: 1, TagName: tagName})
+	stable := unittest.AssertExistsAndLoadBean(t, &repo_model.Attachment{ReleaseID: rel.ID, Name: "stable"})
+	removed := unittest.AssertExistsAndLoadBean(t, &repo_model.Attachment{ReleaseID: rel.ID, Name: "removed"})
+
+	stableDownloads := 0
+	require.NoError(t, uploader.UpsertReleases(ctx, &base.Release{
+		TagName: tagName, Name: "second", Body: "second notes",
+		Assets: []*base.ReleaseAsset{
+			{Name: "stable", Size: new(6), DownloadCount: new(7), DownloadFunc: func() (io.ReadCloser, error) {
+				stableDownloads++
+				return download("stable")()
+			}},
+			{Name: "added", Size: new(0), DownloadCount: new(0), DownloadFunc: download("added")},
+		},
+	}))
+	assert.Zero(t, stableDownloads, "an unchanged asset must not be downloaded again")
+
+	count, err := db.GetEngine(ctx).Where("repo_id = ? AND tag_name = ?", 1, tagName).Count(new(repo_model.Release))
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, count, "the existing release must be updated instead of duplicated")
+
+	rel = unittest.AssertExistsAndLoadBean(t, &repo_model.Release{RepoID: 1, TagName: tagName})
+	assert.Equal(t, "second", rel.Title)
+	assert.Equal(t, "second notes", rel.Note)
+	require.NoError(t, repo_model.GetReleaseAttachments(ctx, rel))
+	require.Len(t, rel.Attachments, 2)
+	attachments := make(map[string]*repo_model.Attachment, len(rel.Attachments))
+	for _, attach := range rel.Attachments {
+		attachments[attach.Name] = attach
+	}
+	assert.Equal(t, stable.ID, attachments["stable"].ID)
+	assert.EqualValues(t, 7, attachments["stable"].DownloadCount)
+	assert.EqualValues(t, 5, attachments["added"].Size)
+	unittest.AssertNotExistsBean(t, &repo_model.Attachment{ID: removed.ID})
+
+	require.NoError(t, uploader.UpsertReleases(ctx, &base.Release{TagName: "v-upsert-new", Name: "new"}))
+	unittest.AssertExistsAndLoadBean(t, &repo_model.Release{RepoID: 1, TagName: "v-upsert-new"})
+}
+
 func TestGiteaUploadRemapLocalUser(t *testing.T) {
 	unittest.PrepareTestEnv(t)
 	doer := unittest.AssertExistsAndLoadBean(t, &user_model.User{ID: 1})

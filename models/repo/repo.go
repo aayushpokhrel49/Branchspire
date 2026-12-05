@@ -657,9 +657,9 @@ func composeSSHCloneURL(doer *user_model.User, ownerName, repoName string, useUR
 	return fmt.Sprintf("%s@%s:%s/%s.git", sshUser, sshHost, url.PathEscape(ownerName), url.PathEscape(repoName))
 }
 
-// ComposeCLICloneCommand returns the gt (gitea-cli) clone command based on the given owner and repository name.
+// ComposeCLICloneCommand returns the bh (branchspire-cli) clone command based on the given owner and repository name.
 func ComposeCLICloneCommand(ctx context.Context, owner, repo string) string {
-	return fmt.Sprintf("gt repo clone %s/%s", url.PathEscape(owner), url.PathEscape(repo))
+	return fmt.Sprintf("bh repo clone %s/%s", url.PathEscape(owner), url.PathEscape(repo))
 }
 
 func (repo *Repository) cloneLink(ctx context.Context, doer *user_model.User, repoPathName string) *CloneLink {

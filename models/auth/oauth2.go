@@ -78,8 +78,8 @@ func BuiltinApplications() map[string]*BuiltinOAuth2Application {
 		RedirectURIs: []string{"http://127.0.0.1", "https://127.0.0.1"},
 	}
 	m["d57cb8c4-630c-4168-8324-ec79935e18d4"] = &BuiltinOAuth2Application{
-		ConfigName:   "gitea-cli",
-		DisplayName:  "gitea-cli",
+		ConfigName:   "branchspire-cli",
+		DisplayName:  "BranchSpire CLI",
 		RedirectURIs: []string{"http://127.0.0.1", "https://127.0.0.1"},
 	}
 	m["b757811a-05c8-4c76-8d74-a5ee3d2073f2"] = &BuiltinOAuth2Application{
@@ -138,6 +138,11 @@ func Init(ctx context.Context) error {
 	for _, app := range registeredApps {
 		if clientIDsToDelete.Contains(app.ClientID) {
 			if err := deleteOAuth2Application(ctx, app.ID, 0); err != nil {
+				return err
+			}
+		}
+		if builtin, ok := builtinApps[app.ClientID]; ok && !clientIDsToDelete.Contains(app.ClientID) && app.Name != builtin.DisplayName {
+			if _, err := db.GetEngine(ctx).ID(app.ID).Cols("name").Update(&OAuth2Application{Name: builtin.DisplayName}); err != nil {
 				return err
 			}
 		}

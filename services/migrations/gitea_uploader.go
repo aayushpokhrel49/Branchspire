@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -265,118 +266,228 @@ func (g *GiteaLocalUploader) CreateLabels(ctx context.Context, labels ...*base.L
 
 // CreateReleases creates releases
 func (g *GiteaLocalUploader) CreateReleases(ctx context.Context, releases ...*base.Release) error {
-	rels := make([]*repo_model.Release, 0, len(releases))
+	return g.syncReleases(ctx, false, releases...)
+}
+
+// UpsertReleases creates releases and updates the existing ones matched by tag name.
+func (g *GiteaLocalUploader) UpsertReleases(ctx context.Context, releases ...*base.Release) error {
+	return g.syncReleases(ctx, true, releases...)
+}
+
+func (g *GiteaLocalUploader) syncReleases(ctx context.Context, upsert bool, releases ...*base.Release) error {
+	createRels := make([]*repo_model.Release, 0, len(releases))
 	for _, release := range releases {
-		if release.Created.IsZero() {
-			if !release.Published.IsZero() {
-				release.Created = release.Published
-			} else {
-				release.Created = time.Now()
+		rel, err := g.buildRelease(ctx, release)
+		if err != nil {
+			return err
+		}
+		if upsert && rel.TagName == "" {
+			log.Warn("Skipped release %q without a valid tag", release.Name)
+			continue
+		}
+
+		var existing *repo_model.Release
+		if upsert {
+			existing, err = repo_model.GetRelease(ctx, g.repo.ID, rel.TagName)
+			if err != nil {
+				if !repo_model.IsErrReleaseNotExist(err) {
+					return err
+				}
+				existing = nil
 			}
 		}
 
-		// SECURITY: The TagName must be a valid git ref
-		if release.TagName != "" && !git.IsValidRefPattern(release.TagName) {
-			release.TagName = ""
-		}
-
-		// SECURITY: The TargetCommitish must be a valid git ref
-		if release.TargetCommitish != "" && !git.IsValidRefPattern(release.TargetCommitish) {
-			release.TargetCommitish = ""
-		}
-
-		publishedAt := util.Iif(release.Published.IsZero(), release.Created, release.Published)
-
-		rel := repo_model.Release{
-			RepoID:        g.repo.ID,
-			TagName:       release.TagName,
-			LowerTagName:  strings.ToLower(release.TagName),
-			Target:        release.TargetCommitish,
-			Title:         release.Name,
-			Note:          release.Body,
-			IsDraft:       release.Draft,
-			IsPrerelease:  release.Prerelease,
-			IsTag:         false,
-			CreatedUnix:   timeutil.TimeStamp(release.Created.Unix()),
-			PublishedUnix: util.Iif(release.Draft, 0, timeutil.TimeStamp(publishedAt.Unix())),
-		}
-
-		if err := g.remapUser(ctx, release, &rel); err != nil {
+		if err := g.buildReleaseAttachments(ctx, release, rel, existing); err != nil {
 			return err
 		}
 
-		// calc NumCommits if possible
-		if rel.TagName != "" {
-			commit, err := g.gitRepo.GetTagCommit(ctx, rel.TagName)
-			if !git.IsErrNotExist(err) {
-				if err != nil {
-					return fmt.Errorf("GetTagCommit[%v]: %w", rel.TagName, err)
-				}
-				rel.Sha1 = commit.ID.String()
-				rel.NumCommits, err = git.CommitsCountOfCommit(ctx, g.repo, commit.ID.String())
-				if err != nil {
-					return fmt.Errorf("CommitsCount: %w", err)
-				}
-				rel.CreatedUnix = timeutil.TimeStamp(commit.Committer.When.Unix()) // dated by its commit like createTag, which re-dates it on every edit anyway
+		if existing != nil {
+			if err := g.updateRelease(ctx, existing, rel); err != nil {
+				return err
 			}
+		} else {
+			createRels = append(createRels, rel)
 		}
-
-		for _, asset := range release.Assets {
-			if asset.Created.IsZero() {
-				if !asset.Updated.IsZero() {
-					asset.Created = asset.Updated
-				} else {
-					asset.Created = release.Created
-				}
-			}
-			attach := repo_model.Attachment{
-				UUID:          uuid.New().String(),
-				RepoID:        g.repo.ID,
-				Name:          asset.Name,
-				DownloadCount: int64(*asset.DownloadCount),
-				Size:          int64(*asset.Size),
-				CreatedUnix:   timeutil.TimeStamp(asset.Created.Unix()),
-			}
-
-			// SECURITY: We cannot check the DownloadURL and DownloadFunc are safe here
-			// ... we must assume that they are safe and simply download the attachment
-			var rc io.ReadCloser
-			var err error
-			if asset.DownloadFunc != nil {
-				rc, err = asset.DownloadFunc()
-			} else if asset.DownloadURL != nil {
-				// asset.DownloadURL maybe a local file
-				// use the migration client so the fetch (including any redirect) is
-				// validated against the migration host allow/block list
-				rc, err = uri.OpenWithClient(*asset.DownloadURL, getMigrationHTTPClient())
-			}
-			if err != nil {
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				WarnAndNotice("Skipped asset %s of release %s: %v", asset.Name, release.TagName, err)
-				continue
-			}
-			if rc != nil {
-				hasher := sha256.New()
-				attach.Size, err = storage.Attachments.Save(attach.RelativePath(), io.TeeReader(rc, hasher), util.Iif(*asset.Size > 0, int64(*asset.Size), -1)) // GitLab links and Forgejo external links report no size
-				rc.Close()
-				if err != nil {
-					return fmt.Errorf("release %s asset %s: %w", release.TagName, asset.Name, err)
-				}
-				attach.HashSHA256 = hex.EncodeToString(hasher.Sum(nil))
-			}
-
-			rel.Attachments = append(rel.Attachments, &attach)
-		}
-
-		rels = append(rels, &rel)
 		if release.Latest {
-			g.latestRelease = &rel
+			g.latestRelease = rel
+		}
+	}
+	if len(createRels) == 0 {
+		return nil
+	}
+	return repo_model.InsertReleases(ctx, createRels...)
+}
+
+func (g *GiteaLocalUploader) buildRelease(ctx context.Context, release *base.Release) (*repo_model.Release, error) {
+	if release.Created.IsZero() {
+		if !release.Published.IsZero() {
+			release.Created = release.Published
+		} else {
+			release.Created = time.Now()
 		}
 	}
 
-	return repo_model.InsertReleases(ctx, rels...)
+	// SECURITY: The TagName must be a valid git ref
+	if release.TagName != "" && !git.IsValidRefPattern(release.TagName) {
+		release.TagName = ""
+	}
+
+	// SECURITY: The TargetCommitish must be a valid git ref
+	if release.TargetCommitish != "" && !git.IsValidRefPattern(release.TargetCommitish) {
+		release.TargetCommitish = ""
+	}
+
+	publishedAt := util.Iif(release.Published.IsZero(), release.Created, release.Published)
+
+	rel := &repo_model.Release{
+		RepoID:        g.repo.ID,
+		TagName:       release.TagName,
+		LowerTagName:  strings.ToLower(release.TagName),
+		Target:        release.TargetCommitish,
+		Title:         release.Name,
+		Note:          release.Body,
+		IsDraft:       release.Draft,
+		IsPrerelease:  release.Prerelease,
+		IsTag:         false,
+		CreatedUnix:   timeutil.TimeStamp(release.Created.Unix()),
+		PublishedUnix: util.Iif(release.Draft, 0, timeutil.TimeStamp(publishedAt.Unix())),
+	}
+
+	if err := g.remapUser(ctx, release, rel); err != nil {
+		return nil, err
+	}
+
+	// calc NumCommits if possible
+	if rel.TagName != "" {
+		commit, err := g.gitRepo.GetTagCommit(ctx, rel.TagName)
+		if !git.IsErrNotExist(err) {
+			if err != nil {
+				return nil, fmt.Errorf("GetTagCommit[%v]: %w", rel.TagName, err)
+			}
+			rel.Sha1 = commit.ID.String()
+			rel.NumCommits, err = git.CommitsCountOfCommit(ctx, g.repo, commit.ID.String())
+			if err != nil {
+				return nil, fmt.Errorf("CommitsCount: %w", err)
+			}
+			rel.CreatedUnix = timeutil.TimeStamp(commit.Committer.When.Unix()) // dated by its commit like createTag, which re-dates it on every edit anyway
+		}
+	}
+	return rel, nil
+}
+
+func (g *GiteaLocalUploader) buildReleaseAttachments(ctx context.Context, release *base.Release, rel, existing *repo_model.Release) error {
+	existingAssets := make(map[string]*repo_model.Attachment)
+	if existing != nil {
+		if err := repo_model.GetReleaseAttachments(ctx, existing); err != nil {
+			return err
+		}
+		for _, attach := range existing.Attachments {
+			existingAssets[attach.Name] = attach
+		}
+	}
+
+	for _, asset := range release.Assets {
+		// Keep unchanged assets, so syncing a mirror does not download every asset again
+		if old, ok := existingAssets[asset.Name]; ok && *asset.Size > 0 && old.Size == int64(*asset.Size) {
+			old.DownloadCount = int64(*asset.DownloadCount)
+			rel.Attachments = append(rel.Attachments, old)
+			continue
+		}
+
+		if asset.Created.IsZero() {
+			if !asset.Updated.IsZero() {
+				asset.Created = asset.Updated
+			} else {
+				asset.Created = release.Created
+			}
+		}
+		attach := &repo_model.Attachment{
+			UUID:          uuid.New().String(),
+			RepoID:        g.repo.ID,
+			Name:          asset.Name,
+			DownloadCount: int64(*asset.DownloadCount),
+			Size:          int64(*asset.Size),
+			CreatedUnix:   timeutil.TimeStamp(asset.Created.Unix()),
+		}
+
+		// SECURITY: We cannot check the DownloadURL and DownloadFunc are safe here
+		// ... we must assume that they are safe and simply download the attachment
+		var rc io.ReadCloser
+		var err error
+		if asset.DownloadFunc != nil {
+			rc, err = asset.DownloadFunc()
+		} else if asset.DownloadURL != nil {
+			// asset.DownloadURL maybe a local file
+			// use the migration client so the fetch (including any redirect) is
+			// validated against the migration host allow/block list
+			rc, err = uri.OpenWithClient(*asset.DownloadURL, getMigrationHTTPClient())
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			WarnAndNotice("Skipped asset %s of release %s: %v", asset.Name, release.TagName, err)
+			continue
+		}
+		if rc != nil {
+			hasher := sha256.New()
+			attach.Size, err = storage.Attachments.Save(attach.RelativePath(), io.TeeReader(rc, hasher), util.Iif(*asset.Size > 0, int64(*asset.Size), -1)) // GitLab links and Forgejo external links report no size
+			rc.Close()
+			if err != nil {
+				return fmt.Errorf("release %s asset %s: %w", release.TagName, asset.Name, err)
+			}
+			attach.HashSHA256 = hex.EncodeToString(hasher.Sum(nil))
+		}
+
+		rel.Attachments = append(rel.Attachments, attach)
+	}
+	return nil
+}
+
+func (g *GiteaLocalUploader) updateRelease(ctx context.Context, existing, rel *repo_model.Release) error {
+	kept := make(map[int64]struct{}, len(rel.Attachments))
+	for _, attach := range rel.Attachments {
+		if attach.ID != 0 {
+			kept[attach.ID] = struct{}{}
+		}
+	}
+	stale := make([]*repo_model.Attachment, 0, len(existing.Attachments))
+	for _, attach := range existing.Attachments {
+		if _, ok := kept[attach.ID]; !ok {
+			stale = append(stale, attach)
+		}
+	}
+
+	rel.ID = existing.ID
+	if err := db.WithTx(ctx, func(ctx context.Context) error {
+		if _, err := repo_model.DeleteAttachments(ctx, stale, false); err != nil {
+			return err
+		}
+		if _, err := db.GetEngine(ctx).ID(rel.ID).AllCols().NoAutoTime().Update(rel); err != nil {
+			return err
+		}
+		for _, attach := range rel.Attachments {
+			attach.ReleaseID = rel.ID
+			if attach.ID == 0 {
+				if _, err := db.GetEngine(ctx).NoAutoTime().Insert(attach); err != nil {
+					return err
+				}
+			} else if _, err := db.GetEngine(ctx).ID(attach.ID).Cols("download_count").Update(attach); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	// Remove the files only after the rows are committed to keep the old assets on failure
+	for _, attach := range stale {
+		if err := storage.Attachments.Delete(attach.RelativePath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Warn("Failed to delete release asset %s: %v", attach.RelativePath(), err)
+		}
+	}
+	return nil
 }
 
 // SyncTags syncs releases with tags in the database

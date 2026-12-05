@@ -4,8 +4,7 @@
 <div class="ui action small input clone-buttons-combo" data-global-init="initRepoCloneButtonsCombo">
 	{{if $cloneLink.SupportHTTPS}}
 		<button type="button" class="ui small button repo-clone-https" data-link="{{$cloneLink.HTTPS}}">HTTPS</button>
-	{{end}}
-	{{if $cloneLink.SupportSSH}}
+	{{else if $cloneLink.SupportSSH}}
 		<button type="button" class="ui small button repo-clone-ssh" data-link="{{$cloneLink.SSH}}">SSH</button>
 	{{end}}
 	<input size="10" class="repo-clone-url js-clone-url" value="{{Iif $cloneLink.SupportHTTPS $cloneLink.HTTPS $cloneLink.SSH}}" readonly>

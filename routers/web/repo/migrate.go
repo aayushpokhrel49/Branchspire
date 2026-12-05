@@ -142,9 +142,16 @@ func MigratePost(ctx *context.Context) {
 		return
 	}
 
+	serviceType := form.Service
+	if serviceType == structs.PlainGitService {
+		if detected := migrations.DetectGitServiceType(form.CloneAddr); detected != structs.PlainGitService {
+			serviceType = detected
+		}
+	}
+
 	remoteAddr, err := git.ParseRemoteAddr(form.CloneAddr, form.AuthUsername, form.AuthPassword)
 	if err == nil {
-		err = migrations.IsMigrateURLAllowedForService(remoteAddr, form.Service, ctx.Doer)
+		err = migrations.IsMigrateURLAllowedForService(remoteAddr, serviceType, ctx.Doer)
 	}
 	if err != nil {
 		handleMigrateRemoteAddrError(ctx, err, "clone_addr")
@@ -168,7 +175,7 @@ func MigratePost(ctx *context.Context) {
 
 	opts := migrations.MigrateOptions{
 		OriginalURL:    form.CloneAddr,
-		GitServiceType: form.Service,
+		GitServiceType: serviceType,
 		CloneAddr:      remoteAddr,
 		RepoName:       form.RepoName,
 		Description:    form.Description,
@@ -187,13 +194,16 @@ func MigratePost(ctx *context.Context) {
 		PullRequests:   form.PullRequests,
 		Releases:       form.Releases,
 	}
+	if serviceType != form.Service {
+		opts.Releases = true // a detected forge has a release API; plain Git only produces tag releases
+	}
 	if opts.Mirror {
 		opts.Issues = false
 		opts.Milestones = false
 		opts.Labels = false
 		opts.Comments = false
 		opts.PullRequests = false
-		opts.Releases = false
+		opts.Releases = true // mirrors always pull their releases, and later syncs keep them updated
 	}
 	if form.Service == structs.CodeCommitService {
 		opts.AWSAccessKeyID = form.AWSAccessKeyID

@@ -199,6 +199,11 @@ func runSync(ctx context.Context, m *repo_model.Mirror) ([]*repo_module.SyncResu
 		log.Error("SyncMirrors [repo: %-v]: failed to synchronize branches: %v", m.Repo, err)
 	}
 
+	log.Trace("SyncMirrors [repo: %-v]: syncing releases...", m.Repo)
+	if err := migrations.SyncMirrorReleases(ctx, m.Repo, m.Repo.MustOwner(ctx), gitRepo); err != nil {
+		log.Error("SyncMirrors [repo: %-v]: failed to synchronize releases: %v", m.Repo, err)
+	}
+
 	log.Trace("SyncMirrors [repo: %-v]: syncing releases with tags...", m.Repo)
 	tagResults, err := repo_module.SyncReleasesWithTags(ctx, m.Repo, gitRepo)
 	if err != nil {

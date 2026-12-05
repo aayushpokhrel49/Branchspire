@@ -59,12 +59,10 @@ function initRepoCloneButtonsCombo(parent: Element) {
 
   const tabHttps = parent.querySelector('.repo-clone-https');
   const tabSsh = parent.querySelector('.repo-clone-ssh');
-  const tabCliEl = parent.querySelector<HTMLElement>('.repo-clone-cli');
-  // the CLI tab is hidden for now, so don't let a stored preference select it
-  const tabCli = tabCliEl && getComputedStyle(tabCliEl).display !== 'none' ? tabCliEl : null;
+  const tabCli = parent.querySelector('.repo-clone-cli');
   const listOpenWithEditorApps = parent.querySelector('.repo-clone-with-apps');
 
-  // not every tab exists in every panel, eg: the admin may disable HTTP/SSH, and the empty repo page has no Gitea CLI tab
+  // not every tab exists in every panel, eg: the admin may disable HTTP/SSH, and the empty repo page has no BranchSpire CLI tab
   const tabByScheme: Record<string, Element | null> = {https: tabHttps, ssh: tabSsh, cli: tabCli};
   const updateClonePanelUi = function() {
     let scheme = localUserSettings.getString('repo-clone-protocol');
@@ -78,7 +76,7 @@ function initRepoCloneButtonsCombo(parent: Element) {
     const isCli = scheme === 'cli';
 
     if (listOpenWithEditorApps) {
-      toggleElem(listOpenWithEditorApps, !isCli); // don't show the "Open with editor apps" list when "Gitea CLI" clone is selected
+      toggleElem(listOpenWithEditorApps, !isCli); // don't show the "Open with editor apps" list when "BranchSpire CLI" clone is selected
     }
 
     if (tabHttps) {

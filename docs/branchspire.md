@@ -14,6 +14,8 @@ particular to BranchSpire.
 | Thing | Value |
 | --- | --- |
 | Binary | `branchspire` |
+| CLI binary | `bh` (BranchSpire CLI, `branchspire-cli`) |
+| Built-in CLI OAuth application | `BranchSpire CLI` (client ID `d57cb8c4-630c-4168-8324-ec79935e18d4`) |
 | Module path | `gitea.dev` |
 | Configuration directory | `custom/` (`custom/conf/app.ini`) |
 | Web UI and instance name | `BranchSpire` (`APP_NAME`) |
@@ -45,8 +47,8 @@ Composed pages (`web_src/css/home.css`, `web_src/css/about.css`):
 - `/` is the sign-up oriented landing ("Your Git. Your rules."), a fixed
   print-gray ("paper") page whose tints do not change with the user's UI
   theme.
-- `/about` is the dark midnight presentation page ("Where your branches
-  converge."), also theme-independent.
+- `/about` reuses the same paper palette with a longer feature and story
+  layout, and is likewise theme-independent.
 - Both reuse the custom footer.
 
 Sign-in / sign-up (`web_src/css/auth.css`, commit `be5a977264`):
@@ -76,6 +78,21 @@ Dashboard onboarding (commit `203d7d60ec`):
 - The signed-out-style guide card on the dashboard uses
   `User.CanCreateRepo` (added in `models/user/user.go`) so the
   "create repository" button only shows when the user may create one.
+
+Clone panel (`templates/repo/clone_panel.tmpl`):
+
+- Normal repositories offer HTTPS and the BranchSpire CLI (`bh repo clone
+  owner/repo`). SSH remains a valid git transport but is no longer shown in
+  the panel; wiki repositories keep the SSH option when HTTPS is disabled.
+
+Pull mirrors:
+
+- Creating a mirror from a forge (BranchSpire/Gitea, GitHub, GitLab, …)
+  migrates its releases — tag version, release notes, and release asset files —
+  and every later mirror sync creates new releases and updates changed ones.
+  Unchanged assets are not downloaded again. Releases deleted upstream are
+  kept locally. A plain Git mirror has no release API, so only its tags are
+  shown.
 
 ## Configuration
 

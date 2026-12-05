@@ -95,6 +95,13 @@ func Migrate(ctx *context.APIContext) {
 	}
 
 	gitServiceType := convert.ToGitServiceType(form.Service)
+	autoDetected := false
+	if gitServiceType == api.PlainGitService {
+		if detected := migrations.DetectGitServiceType(form.CloneAddr); detected != api.PlainGitService {
+			gitServiceType = detected
+			autoDetected = true
+		}
+	}
 
 	remoteAddr, err := git.ParseRemoteAddr(form.CloneAddr, form.AuthUsername, form.AuthPassword)
 	if err == nil {
@@ -152,13 +159,16 @@ func Migrate(ctx *context.APIContext) {
 		GitServiceType: gitServiceType,
 		MirrorInterval: form.MirrorInterval,
 	}
+	if autoDetected {
+		opts.Releases = true // a detected forge has a release API; plain Git only produces tag releases
+	}
 	if opts.Mirror {
 		opts.Issues = false
 		opts.Milestones = false
 		opts.Labels = false
 		opts.Comments = false
 		opts.PullRequests = false
-		opts.Releases = false
+		opts.Releases = true // mirrors always pull their releases, and later syncs keep them updated
 	}
 	if gitServiceType == api.CodeCommitService {
 		opts.AWSAccessKeyID = form.AWSAccessKeyID

@@ -1282,6 +1282,7 @@ body:has(.page-content.about-home) .home-footer-base {
 @media (max-width: 700px) {
   .about-section-head {
     display: block;
+    margin-bottom: 28px;
   }
 
   .about-section-head p {
@@ -1317,6 +1318,44 @@ body:has(.page-content.about-home) .home-footer-base {
 
   .about-cta-inner h2 {
     font-size: clamp(3.8rem, 15vw, 6rem);
+  }
+
+  .about-hero {
+    padding-block: 48px 56px;
+  }
+
+  .about-numbers,
+  .about-principles {
+    padding-block: 48px;
+  }
+
+  .about-capabilities,
+  .about-anywhere,
+  .about-colophon {
+    padding-block: 56px;
+  }
+
+  .about-cta {
+    padding-block: 64px 56px;
+  }
+
+  .about-feature-list {
+    gap: 48px;
+  }
+
+  .about-hero-lede,
+  .about-cta-inner p {
+    margin-top: 18px;
+  }
+
+  .about-hero-actions,
+  .about-cta-actions {
+    margin-top: 24px;
+    gap: 14px;
+  }
+
+  .about-colophon-links a {
+    min-height: 44px;
   }
 }
 
@@ -1662,7 +1701,8 @@ body:has(.page-content.about-page.docs-page:not(.about-home)) .home-footer nav a
 
 .about-principles {
   padding-block: clamp(64px, 8vw, 110px);
-  border-top: 1px solid var(--about-ui-line);
+  border-top: 0;
+  background: var(--about-paper-2);
 }
 
 .about-principles-grid {
@@ -1676,7 +1716,7 @@ body:has(.page-content.about-page.docs-page:not(.about-home)) .home-footer nav a
   flex-direction: column;
   gap: 10px;
   padding: clamp(22px, 3vw, 30px);
-  border: 1px solid var(--about-ui-line);
+  border: 0;
   border-radius: var(--about-radius);
   background: var(--about-white);
 }
@@ -1690,8 +1730,8 @@ body:has(.page-content.about-page.docs-page:not(.about-home)) .home-footer nav a
 }
 
 .about-principle p {
-  color: var(--about-ui-muted);
-  font-size: 14.5px;
+  color: var(--about-ink);
+  font-size: 16px;
   line-height: 1.6;
 }
 
@@ -1712,16 +1752,9 @@ body:has(.page-content.about-page.docs-page:not(.about-home)) .home-footer nav a
   flex-direction: column;
   gap: 12px;
   padding: clamp(22px, 3vw, 30px);
-  border: 1px solid var(--about-ui-line);
+  border: 0;
   border-radius: var(--about-radius);
   background: var(--about-white);
-}
-
-.about-timeline-item .about-timeline-step {
-  color: var(--about-ui-icon);
-  font-family: var(--fonts-monospace);
-  font-size: 12px;
-  letter-spacing: 0.08em;
 }
 
 .about-timeline-item h3 {
@@ -1733,8 +1766,8 @@ body:has(.page-content.about-page.docs-page:not(.about-home)) .home-footer nav a
 }
 
 .about-timeline-item p {
-  color: var(--about-ui-muted);
-  font-size: 14.5px;
+  color: var(--about-ink);
+  font-size: 16px;
   line-height: 1.6;
 }
 
@@ -1746,7 +1779,7 @@ body:has(.page-content.about-page.docs-page:not(.about-home)) .home-footer nav a
 }
 
 .about-faq details {
-  border: 1px solid var(--about-ui-line);
+  border: 0;
   border-radius: var(--about-radius);
   background: var(--about-white);
 }
@@ -1781,8 +1814,8 @@ body:has(.page-content.about-page.docs-page:not(.about-home)) .home-footer nav a
 
 .about-faq details p {
   padding: 0 18px 16px;
-  color: var(--about-muted);
-  font-size: 14.5px;
+  color: var(--about-ink);
+  font-size: 16px;
   line-height: 1.65;
 }
 
@@ -1790,8 +1823,8 @@ body:has(.page-content.about-page.docs-page:not(.about-home)) .home-footer nav a
 .about-colophon-fork {
   margin-top: 14px;
   max-width: 56ch;
-  color: var(--about-ui-muted);
-  font-size: 14.5px;
+  color: var(--about-ink);
+  font-size: 16px;
   line-height: 1.65;
 }
 
