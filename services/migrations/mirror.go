@@ -54,7 +54,7 @@ func SyncMirrorReleases(ctx context.Context, repo *repo_model.Repository, doer *
 	if cloneURL.Scheme != "http" && cloneURL.Scheme != "https" {
 		return nil
 	}
-	if err := IsMigrateURLAllowed(cloneAddr, doer); err != nil {
+	if err := IsMigrateURLAllowed(cloneAddr); err != nil {
 		return fmt.Errorf("SyncMirrorReleases: %w", err)
 	}
 
