@@ -94,6 +94,13 @@ Pull mirrors:
   kept locally. A plain Git mirror has no release API, so only its tags are
   shown.
 
+## Repository migrations
+
+Migrated repositories become available after their code, metadata, and issues
+are imported. Releases and release assets continue syncing in the background
+afterwards, downloading up to `[migrations] RELEASE_ASSET_CONCURRENCY` assets
+at a time (default `4`).
+
 ## Configuration
 
 Everything lives in `custom/conf/app.ini`, created on first run. The full

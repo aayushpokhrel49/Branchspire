@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"gitea.dev/modules/git"
@@ -87,6 +88,7 @@ type GithubDownloaderV3 struct {
 	issueCursor     string
 	nextIssueCursor string
 	countPaginated  bool // GitBucket sends no Link header
+	mu              sync.Mutex
 }
 
 // NewGithubDownloaderV3 creates a github Downloader via github v3 API
@@ -142,6 +144,12 @@ func (g *GithubDownloaderV3) addClient(client *http.Client, baseURL string) erro
 }
 
 func (g *GithubDownloaderV3) waitAndPickClient(ctx context.Context) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.waitAndPickClientLocked(ctx)
+}
+
+func (g *GithubDownloaderV3) waitAndPickClientLocked(ctx context.Context) {
 	var recentIdx int
 	var maxRemaining int
 	for i := 0; i < len(g.clients); i++ {
@@ -165,7 +173,7 @@ func (g *GithubDownloaderV3) waitAndPickClient(ctx context.Context) {
 		case <-timer.C:
 		}
 
-		err := g.RefreshRate(ctx)
+		err := g.refreshRateLocked(ctx)
 		if err != nil {
 			log.Error("g.getClient().RateLimit.Get: %s", err)
 			return // the stale reset time is in the past, so looping would spin
@@ -173,33 +181,69 @@ func (g *GithubDownloaderV3) waitAndPickClient(ctx context.Context) {
 	}
 }
 
+func (g *GithubDownloaderV3) pickClient(ctx context.Context) (*github.Client, int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.waitAndPickClientLocked(ctx)
+	return g.clients[g.curClientIdx], g.curClientIdx
+}
+
 // RefreshRate update the current rate (doesn't count in rate limit)
 func (g *GithubDownloaderV3) RefreshRate(ctx context.Context) error {
-	rates, _, err := g.getClient().RateLimit.Get(ctx)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.refreshRateLocked(ctx)
+}
+
+func (g *GithubDownloaderV3) refreshRateLocked(ctx context.Context) error {
+	rate, err := g.fetchRate(ctx, g.clients[g.curClientIdx])
 	if err != nil {
-		// if rate limit is not enabled, ignore it
-		if strings.Contains(err.Error(), "404") {
-			g.setRate(nil)
-			return nil
-		}
 		return err
 	}
-
-	g.setRate(rates.GetCore())
+	g.rates[g.curClientIdx] = rate
 	return nil
 }
 
+func (g *GithubDownloaderV3) refreshRateForClient(ctx context.Context, client *github.Client, idx int) error {
+	rate, err := g.fetchRate(ctx, client)
+	if err != nil {
+		return err
+	}
+	g.mu.Lock()
+	g.rates[idx] = rate
+	g.mu.Unlock()
+	return nil
+}
+
+func (g *GithubDownloaderV3) fetchRate(ctx context.Context, client *github.Client) (*github.Rate, error) {
+	rates, _, err := client.RateLimit.Get(ctx)
+	if err != nil {
+		// if rate limit is not enabled, ignore it
+		if strings.Contains(err.Error(), "404") {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return rates.GetCore(), nil
+}
+
 func (g *GithubDownloaderV3) getClient() *github.Client {
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	return g.clients[g.curClientIdx]
 }
 
 func (g *GithubDownloaderV3) setRate(rate *github.Rate) {
+	g.mu.Lock()
 	g.rates[g.curClientIdx] = rate
+	g.mu.Unlock()
 }
 
 func (g *GithubDownloaderV3) setRateFromResponse(resp *github.Response) {
 	if resp != nil && resp.Rate.Limit > 0 {
-		g.setRate(&resp.Rate)
+		g.mu.Lock()
+		g.rates[g.curClientIdx] = &resp.Rate
+		g.mu.Unlock()
 	}
 }
 
@@ -346,12 +390,12 @@ func (g *GithubDownloaderV3) convertGithubRelease(ctx context.Context, rel *gith
 			Created:       asset.CreatedAt.Time,
 			Updated:       asset.UpdatedAt.Time,
 			DownloadFunc: func() (io.ReadCloser, error) {
-				g.waitAndPickClient(ctx)
-				readCloser, redirectURL, err := g.getClient().Repositories.DownloadReleaseAsset(ctx, g.repoOwner, g.repoName, assetID, nil)
+				client, clientIdx := g.pickClient(ctx)
+				readCloser, redirectURL, err := client.Repositories.DownloadReleaseAsset(ctx, g.repoOwner, g.repoName, assetID, nil)
 				if err != nil {
 					return nil, err
 				}
-				if err := g.RefreshRate(ctx); err != nil {
+				if err := g.refreshRateForClient(ctx, client, clientIdx); err != nil {
 					log.Error("g.getClient().RateLimits: %s", err)
 				}
 
@@ -372,9 +416,8 @@ func (g *GithubDownloaderV3) convertGithubRelease(ctx context.Context, rel *gith
 					return io.NopCloser(strings.NewReader(redirectURL)), nil
 				}
 
-				g.waitAndPickClient(ctx)
 				rc, err := downloadAsset(ctx, getMigrationHTTPClient(), redirectURL)
-				if err1 := g.RefreshRate(ctx); err1 != nil {
+				if err1 := g.refreshRateForClient(ctx, client, clientIdx); err1 != nil {
 					log.Error("g.RefreshRate(): %s", err1)
 				}
 				return rc, err

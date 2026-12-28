@@ -20,6 +20,7 @@ import (
 
 	"github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestIsAuthenticationError(t *testing.T) {
@@ -70,6 +71,61 @@ func TestIsMigrateURLAllowedForService(t *testing.T) {
 		assert.ErrorAs(t, IsMigrateURLAllowedForService(addr, svc), new(*git.ErrInvalidCloneAddr), "%d", svc)
 	}
 }
+
+func TestMigrateRepositoryWithDeferredReleases(t *testing.T) {
+	for _, includeReleases := range []bool{true, false} {
+		t.Run(fmt.Sprintf("includeReleases=%t", includeReleases), func(t *testing.T) {
+			migration := &releaseMigration{releases: []*base.Release{{TagName: "v1"}}}
+			opts := base.MigrateOptions{
+				CloneAddr: "https://127.0.0.1/owner/repo.git",
+				Releases:  true,
+			}
+			require.NoError(t, migrateRepositoryWithOptions(t.Context(), migration, migration, opts, nil, includeReleases))
+			assert.Equal(t, includeReleases, migration.createRepoOpts.Releases)
+			if includeReleases {
+				assert.Equal(t, []string{"create", "releases", "tags", "finish"}, migration.calls)
+			} else {
+				assert.Equal(t, []string{"create", "finish"}, migration.calls)
+			}
+		})
+	}
+}
+
+type releaseMigration struct {
+	base.NullDownloader
+	base.Uploader
+	releases       []*base.Release
+	calls          []string
+	createRepoOpts base.MigrateOptions
+}
+
+func (m *releaseMigration) MaxBatchInsertSize(string) int { return 10 }
+
+func (m *releaseMigration) GetRepoInfo(context.Context) (*base.Repository, error) {
+	return &base.Repository{Name: "repo", CloneURL: "https://127.0.0.1/owner/repo.git"}, nil
+}
+
+func (m *releaseMigration) GetReleases(context.Context) ([]*base.Release, error) {
+	m.calls = append(m.calls, "releases")
+	return m.releases, nil
+}
+
+func (m *releaseMigration) CreateRepo(_ context.Context, _ *base.Repository, opts base.MigrateOptions) error {
+	m.calls = append(m.calls, "create")
+	m.createRepoOpts = opts
+	return nil
+}
+
+func (m *releaseMigration) CreateReleases(_ context.Context, _ ...*base.Release) error { return nil }
+func (m *releaseMigration) SyncTags(context.Context) error {
+	m.calls = append(m.calls, "tags")
+	return nil
+}
+func (m *releaseMigration) Finish(context.Context) error {
+	m.calls = append(m.calls, "finish")
+	return nil
+}
+func (m *releaseMigration) Close() {}
 
 func TestMigrateRepositoryIssueData(t *testing.T) {
 	for repoComments, want := range map[bool][]string{

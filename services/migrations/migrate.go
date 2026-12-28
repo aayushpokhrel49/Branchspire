@@ -88,6 +88,15 @@ func IsLFSEndpointAllowed(endpoint string) error {
 
 // MigrateRepository migrate repository according MigrateOptions
 func MigrateRepository(ctx context.Context, doer *user_model.User, ownerName string, opts base.MigrateOptions, messenger base.Messenger) (*repo_model.Repository, error) {
+	return migrateRepositoryFromSource(ctx, doer, ownerName, opts, messenger, true)
+}
+
+// MigrateRepositoryWithoutReleases migrates the repository code and metadata without releases.
+func MigrateRepositoryWithoutReleases(ctx context.Context, doer *user_model.User, ownerName string, opts base.MigrateOptions, messenger base.Messenger) (*repo_model.Repository, error) {
+	return migrateRepositoryFromSource(ctx, doer, ownerName, opts, messenger, false)
+}
+
+func migrateRepositoryFromSource(ctx context.Context, doer *user_model.User, ownerName string, opts base.MigrateOptions, messenger base.Messenger, includeReleases bool) (*repo_model.Repository, error) {
 	err := IsMigrateURLAllowedForService(opts.CloneAddr, opts.GitServiceType)
 	if err != nil {
 		return nil, err
@@ -106,7 +115,7 @@ func MigrateRepository(ctx context.Context, doer *user_model.User, ownerName str
 	uploader := NewGiteaLocalUploader(ctx, doer, ownerName, opts.RepoName)
 	uploader.gitServiceType = opts.GitServiceType
 
-	if err := migrateRepository(ctx, downloader, wrapGithubIssueRecoveryUploader(uploader, downloader), opts, messenger); err != nil {
+	if err := migrateRepositoryWithOptions(ctx, downloader, wrapGithubIssueRecoveryUploader(uploader, downloader), opts, messenger, includeReleases); err != nil {
 		if err1 := uploader.Rollback(); err1 != nil {
 			log.Error("rollback failed: %v", err1)
 		}
@@ -117,6 +126,42 @@ func MigrateRepository(ctx context.Context, doer *user_model.User, ownerName str
 		return nil, err
 	}
 	return uploader.repo, nil
+}
+
+// SyncRepositoryReleases syncs releases and tags of a repository from its source forge.
+func SyncRepositoryReleases(ctx context.Context, repo *repo_model.Repository, doer *user_model.User, ownerName string, opts base.MigrateOptions, messenger base.Messenger) error {
+	if !opts.Releases {
+		return nil
+	}
+	if err := IsMigrateURLAllowedForService(opts.CloneAddr, opts.GitServiceType); err != nil {
+		return err
+	}
+	downloader, err := newDownloader(ctx, ownerName, opts)
+	if err != nil {
+		return err
+	}
+
+	gitRepo, err := git.OpenRepository(ctx, repo)
+	if err != nil {
+		return err
+	}
+	defer gitRepo.Close()
+
+	uploader := NewGiteaLocalUploader(ctx, doer, ownerName, repo.Name)
+	uploader.repo = repo
+	uploader.gitRepo = gitRepo
+	uploader.gitServiceType = opts.GitServiceType
+	uploader.sameApp = strings.HasPrefix(repo.OriginalURL, setting.AppURL)
+
+	if messenger == nil {
+		messenger = base.NilMessenger
+	}
+	log.Trace("migrating releases")
+	messenger("repo.migrate.migrating_releases")
+	if err := migrateMetadataBatches(ctx, uploader, "release", downloader.GetReleases, uploader.UpsertReleases); err != nil {
+		return err
+	}
+	return uploader.SyncTags(ctx)
 }
 
 func newDownloader(ctx context.Context, ownerName string, opts base.MigrateOptions) (base.Downloader, error) {
@@ -154,6 +199,10 @@ func newDownloader(ctx context.Context, ownerName string, opts base.MigrateOptio
 }
 
 func migrateRepository(ctx context.Context, downloader base.Downloader, uploader base.Uploader, opts base.MigrateOptions, messenger base.Messenger) error {
+	return migrateRepositoryWithOptions(ctx, downloader, uploader, opts, messenger, true)
+}
+
+func migrateRepositoryWithOptions(ctx context.Context, downloader base.Downloader, uploader base.Uploader, opts base.MigrateOptions, messenger base.Messenger, includeReleases bool) error {
 	if messenger == nil {
 		messenger = base.NilMessenger
 	}
@@ -194,12 +243,16 @@ func migrateRepository(ctx context.Context, downloader base.Downloader, uploader
 
 	log.Trace("migrating git data from %s", util.SanitizeCredentialURLs(repo.CloneURL))
 	messenger("repo.migrate.migrating_git")
-	if err = uploader.CreateRepo(ctx, repo, opts); err != nil {
+	repoOpts := opts
+	if !includeReleases {
+		repoOpts.Releases = false // sync tags with the code, releases are fetched in the background afterwards
+	}
+	if err = uploader.CreateRepo(ctx, repo, repoOpts); err != nil {
 		return err
 	}
 	defer uploader.Close()
 
-	if err := migrateRepositoryMetadata(ctx, downloader, uploader, opts, messenger); err != nil {
+	if err := migrateRepositoryMetadata(ctx, downloader, uploader, opts, messenger, includeReleases); err != nil {
 		return err
 	}
 	if err := migrateRepositoryIssueData(ctx, downloader, uploader, opts, messenger); err != nil {
@@ -208,7 +261,7 @@ func migrateRepository(ctx context.Context, downloader base.Downloader, uploader
 	return uploader.Finish(ctx)
 }
 
-func migrateRepositoryMetadata(ctx context.Context, downloader base.Downloader, uploader base.Uploader, opts base.MigrateOptions, messenger base.Messenger) error {
+func migrateRepositoryMetadata(ctx context.Context, downloader base.Downloader, uploader base.Uploader, opts base.MigrateOptions, messenger base.Messenger, includeReleases bool) error {
 	log.Trace("migrating topics")
 	messenger("repo.migrate.migrating_topics")
 	topics, err := downloader.GetTopics(ctx)
@@ -238,7 +291,7 @@ func migrateRepositoryMetadata(ctx context.Context, downloader base.Downloader, 
 			return err
 		}
 	}
-	if opts.Releases {
+	if includeReleases && opts.Releases {
 		log.Trace("migrating releases")
 		messenger("repo.migrate.migrating_releases")
 		if err := migrateMetadataBatches(ctx, uploader, "release", downloader.GetReleases, uploader.CreateReleases); err != nil {

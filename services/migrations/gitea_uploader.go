@@ -38,6 +38,8 @@ import (
 	"gitea.dev/services/gitdiff"
 	"gitea.dev/services/pull"
 	repo_service "gitea.dev/services/repository"
+
+	"golang.org/x/sync/errgroup"
 )
 
 var _ base.Uploader = &GiteaLocalUploader{}
@@ -384,11 +386,18 @@ func (g *GiteaLocalUploader) buildReleaseAttachments(ctx context.Context, releas
 		}
 	}
 
-	for _, asset := range release.Assets {
+	type pendingAsset struct {
+		index  int
+		asset  *base.ReleaseAsset
+		attach *repo_model.Attachment
+	}
+	attachments := make([]*repo_model.Attachment, len(release.Assets))
+	pending := make([]pendingAsset, 0, len(release.Assets))
+	for i, asset := range release.Assets {
 		// Keep unchanged assets, so syncing a mirror does not download every asset again
 		if old, ok := existingAssets[asset.Name]; ok && *asset.Size > 0 && old.Size == int64(*asset.Size) {
 			old.DownloadCount = int64(*asset.DownloadCount)
-			rel.Attachments = append(rel.Attachments, old)
+			attachments[i] = old
 			continue
 		}
 
@@ -407,37 +416,62 @@ func (g *GiteaLocalUploader) buildReleaseAttachments(ctx context.Context, releas
 			Size:          int64(*asset.Size),
 			CreatedUnix:   timeutil.TimeStamp(asset.Created.Unix()),
 		}
+		attachments[i] = attach
+		pending = append(pending, pendingAsset{index: i, asset: asset, attach: attach})
+	}
 
-		// SECURITY: We cannot check the DownloadURL and DownloadFunc are safe here
-		// ... we must assume that they are safe and simply download the attachment
-		var rc io.ReadCloser
-		var err error
-		if asset.DownloadFunc != nil {
-			rc, err = asset.DownloadFunc()
-		} else if asset.DownloadURL != nil {
-			// asset.DownloadURL maybe a local file
-			// use the migration client so the fetch (including any redirect) is
-			// validated against the migration host allow/block list
-			rc, err = uri.OpenWithClient(*asset.DownloadURL, getMigrationHTTPClient())
-		}
-		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
+	skipped := make([]bool, len(release.Assets))
+	eg, gctx := errgroup.WithContext(ctx)
+	eg.SetLimit(max(1, setting.Migrations.ReleaseAssetConcurrency))
+	for _, item := range pending {
+		eg.Go(func() error {
+			if err := gctx.Err(); err != nil {
+				return err
 			}
-			WarnAndNotice("Skipped asset %s of release %s: %v", asset.Name, release.TagName, err)
-			continue
-		}
-		if rc != nil {
-			hasher := sha256.New()
-			attach.Size, err = storage.Attachments.Save(attach.RelativePath(), io.TeeReader(rc, hasher), util.Iif(*asset.Size > 0, int64(*asset.Size), -1)) // GitLab links and Forgejo external links report no size
-			rc.Close()
+
+			// SECURITY: We cannot check the DownloadURL and DownloadFunc are safe here
+			// ... we must assume that they are safe and simply download the attachment
+			var rc io.ReadCloser
+			var err error
+			if item.asset.DownloadFunc != nil {
+				rc, err = item.asset.DownloadFunc()
+			} else if item.asset.DownloadURL != nil {
+				// asset.DownloadURL maybe a local file
+				// use the migration client so the fetch (including any redirect) is
+				// validated against the migration host allow/block list
+				rc, err = uri.OpenWithClient(*item.asset.DownloadURL, getMigrationHTTPClient())
+			}
 			if err != nil {
-				return fmt.Errorf("release %s asset %s: %w", release.TagName, asset.Name, err)
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				WarnAndNotice("Skipped asset %s of release %s: %v", item.asset.Name, release.TagName, err)
+				skipped[item.index] = true
+				return nil
 			}
-			attach.HashSHA256 = hex.EncodeToString(hasher.Sum(nil))
+			if rc != nil {
+				if err := gctx.Err(); err != nil {
+					rc.Close()
+					return err
+				}
+				hasher := sha256.New()
+				item.attach.Size, err = storage.Attachments.Save(item.attach.RelativePath(), io.TeeReader(rc, hasher), util.Iif(*item.asset.Size > 0, int64(*item.asset.Size), -1)) // GitLab links and Forgejo external links report no size
+				rc.Close()
+				if err != nil {
+					return fmt.Errorf("release %s asset %s: %w", release.TagName, item.asset.Name, err)
+				}
+				item.attach.HashSHA256 = hex.EncodeToString(hasher.Sum(nil))
+			}
+			return nil
+		})
+	}
+	if err := eg.Wait(); err != nil {
+		return err
+	}
+	for i, attach := range attachments {
+		if attach != nil && !skipped[i] {
+			rel.Attachments = append(rel.Attachments, attach)
 		}
-
-		rel.Attachments = append(rel.Attachments, attach)
 	}
 	return nil
 }

@@ -24,13 +24,18 @@ import (
 )
 
 // taskQueue is a global queue of tasks
-var taskQueue *queue.WorkerPoolQueue[*admin_model.Task]
+var (
+	taskQueue        *queue.WorkerPoolQueue[*admin_model.Task]
+	releaseTaskQueue *queue.WorkerPoolQueue[*admin_model.Task]
+)
 
 // Run a task
 func Run(ctx context.Context, t *admin_model.Task) error {
 	switch t.Type {
 	case structs.TaskTypeMigrateRepo:
 		return runMigrateTask(ctx, t)
+	case structs.TaskTypeSyncReleases:
+		return runSyncReleasesTask(ctx, t)
 	default:
 		return fmt.Errorf("Unknown task type: %d", t.Type)
 	}
@@ -42,7 +47,12 @@ func Init() error {
 	if taskQueue == nil {
 		return errors.New("unable to create task queue")
 	}
+	releaseTaskQueue = queue.CreateSimpleQueue(graceful.GetManager().ShutdownContext(), "task_release", handler)
+	if releaseTaskQueue == nil {
+		return errors.New("unable to create release task queue")
+	}
 	go graceful.GetManager().RunWithCancel(taskQueue)
+	go graceful.GetManager().RunWithCancel(releaseTaskQueue)
 	return nil
 }
 

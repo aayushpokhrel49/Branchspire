@@ -6,11 +6,14 @@ package migrations
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,7 +28,10 @@ import (
 	"gitea.dev/modules/graceful"
 	base "gitea.dev/modules/migration"
 	"gitea.dev/modules/optional"
+	"gitea.dev/modules/setting"
+	"gitea.dev/modules/storage"
 	"gitea.dev/modules/structs"
+	"gitea.dev/modules/test"
 	repo_service "gitea.dev/services/repository"
 
 	"github.com/stretchr/testify/assert"
@@ -164,6 +170,65 @@ func TestCreateReleases(t *testing.T) {
 	require.NoError(t, dumper.CreateReleases(t.Context(), sourceRelease))
 	require.Len(t, sourceRelease.Assets, 1)
 	assert.Equal(t, "kept", sourceRelease.Assets[0].Name)
+}
+
+func TestBuildReleaseAttachmentsParallel(t *testing.T) {
+	unittest.PrepareTestEnv(t)
+	defer test.MockVariableValue(&setting.Migrations.ReleaseAssetConcurrency, 3)()
+	ctx := t.Context()
+	uploader := NewGiteaLocalUploader(ctx, nil, "owner", "repo")
+	uploader.repo = &repo_model.Repository{ID: 1}
+
+	started := make(chan struct{})
+	var startedOnce sync.Once
+	var inFlight, maxInFlight atomic.Int32
+	const assetCount = 4
+	assets := make([]*base.ReleaseAsset, assetCount)
+	contents := make([]string, assetCount)
+	for i := range assetCount {
+		contents[i] = strings.Repeat("x", i+1)
+		assets[i] = &base.ReleaseAsset{
+			Name:          fmt.Sprintf("asset-%d", i),
+			Size:          new(0),
+			DownloadCount: new(0),
+			DownloadFunc: func() (io.ReadCloser, error) {
+				n := inFlight.Add(1)
+				for {
+					max := maxInFlight.Load()
+					if n <= max || maxInFlight.CompareAndSwap(max, n) {
+						break
+					}
+				}
+				if n == 3 {
+					startedOnce.Do(func() { close(started) })
+				}
+				select {
+				case <-started:
+				case <-time.After(2 * time.Second):
+					inFlight.Add(-1)
+					return nil, errors.New("release assets were not downloaded in parallel")
+				}
+				inFlight.Add(-1)
+				return io.NopCloser(strings.NewReader(contents[i])), nil
+			},
+		}
+	}
+
+	release := &base.Release{TagName: "v1", Created: time.Now(), Assets: assets}
+	rel := &repo_model.Release{}
+	require.NoError(t, uploader.buildReleaseAttachments(ctx, release, rel, nil))
+	require.Len(t, rel.Attachments, assetCount)
+	assert.Equal(t, int32(3), maxInFlight.Load())
+
+	for i, attach := range rel.Attachments {
+		assert.Equal(t, assets[i].Name, attach.Name)
+		obj, err := storage.Attachments.Open(attach.RelativePath())
+		require.NoError(t, err)
+		data, err := io.ReadAll(obj)
+		require.NoError(t, obj.Close())
+		require.NoError(t, err)
+		assert.Equal(t, contents[i], string(data))
+	}
 }
 
 func TestUpsertReleases(t *testing.T) {

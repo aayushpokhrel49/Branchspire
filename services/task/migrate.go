@@ -45,16 +45,59 @@ func handleCreateError(owner *user_model.User, err error) error {
 	}
 }
 
+func failReleaseSyncTask(ctx context.Context, t *admin_model.Task, err error) {
+	err = util.SanitizeErrorCredentialURLs(err)
+	log.Error("Release sync task[%d] by DoerID[%d] to RepoID[%d] for OwnerID[%d] failed: %v", t.ID, t.DoerID, t.RepoID, t.OwnerID, err)
+	t.EndTime = timeutil.TimeStampNow()
+	t.Status = structs.TaskStatusFailed
+	t.Message = err.Error()
+	if updateErr := t.UpdateCols(ctx, "status", "message", "end_time"); updateErr != nil {
+		log.Error("Task UpdateCols failed: %v", updateErr)
+	}
+	if clearErr := admin_model.ClearTaskCredentials(ctx, t); clearErr != nil {
+		log.Error("ClearTaskCredentials[%d] failed: %v", t.ID, clearErr)
+	}
+}
+
+func queueReleaseSyncTask(ctx context.Context, t *admin_model.Task) {
+	if err := admin_model.CreateTask(ctx, t); err != nil {
+		log.Error("Create release sync task failed: %v", err)
+		return
+	}
+	if releaseTaskQueue == nil {
+		failReleaseSyncTask(ctx, t, errors.New("release task queue is not initialized"))
+		return
+	}
+	if err := releaseTaskQueue.Push(t); err != nil {
+		failReleaseSyncTask(ctx, t, err)
+	}
+}
+
 func runMigrateTask(ctx context.Context, t *admin_model.Task) (err error) {
+	var opts *migration.MigrateOptions
 	defer func(ctx context.Context) {
 		if e := recover(); e != nil {
 			err = fmt.Errorf("PANIC whilst trying to do migrate task: %v", e)
 			log.Error("PANIC during runMigrateTask[%d] by DoerID[%d] to RepoID[%d] for OwnerID[%d]: %v\nStacktrace: %v", t.ID, t.DoerID, t.RepoID, t.OwnerID, e, log.Stack(2))
 		}
+		var releaseTask *admin_model.Task
+		if err == nil && opts != nil && opts.Releases {
+			releaseTask = &admin_model.Task{
+				DoerID:         t.DoerID,
+				OwnerID:        t.OwnerID,
+				RepoID:         t.RepoID,
+				Type:           structs.TaskTypeSyncReleases,
+				Status:         structs.TaskStatusQueued,
+				PayloadContent: t.PayloadContent, // copy before credentials are cleared
+			}
+		}
 		if err == nil {
 			err = admin_model.FinishMigrateTask(ctx, t)
 			if err == nil {
 				notify_service.MigrateRepository(ctx, t.Doer, t.Owner, t.Repo)
+				if releaseTask != nil {
+					queueReleaseSyncTask(ctx, releaseTask)
+				}
 				return
 			}
 
@@ -89,7 +132,6 @@ func runMigrateTask(ctx context.Context, t *admin_model.Task) (err error) {
 		return err
 	}
 
-	var opts *migration.MigrateOptions
 	opts, err = t.MigrateConfig()
 	if err != nil {
 		return err
@@ -124,7 +166,7 @@ func runMigrateTask(ctx context.Context, t *admin_model.Task) (err error) {
 		}
 	}()
 
-	t.Repo, err = migrations.MigrateRepository(ctx, t.Doer, t.Owner.Name, *opts, func(format string, args ...any) {
+	t.Repo, err = migrations.MigrateRepositoryWithoutReleases(ctx, t.Doer, t.Owner.Name, *opts, func(format string, args ...any) {
 		message := admin_model.TranslatableMessage{
 			Format: format,
 			Args:   args,
@@ -155,4 +197,56 @@ func runMigrateTask(ctx context.Context, t *admin_model.Task) (err error) {
 	// do not be tempted to coalesce this line with the return
 	err = handleCreateError(t.Owner, err)
 	return err
+}
+
+func runSyncReleasesTask(ctx context.Context, t *admin_model.Task) (err error) {
+	defer func(ctx context.Context) {
+		if e := recover(); e != nil {
+			err = fmt.Errorf("PANIC whilst trying to sync releases task: %v", e)
+			log.Error("PANIC during runSyncReleasesTask[%d] by DoerID[%d] to RepoID[%d] for OwnerID[%d]: %v\nStacktrace: %v", t.ID, t.DoerID, t.RepoID, t.OwnerID, e, log.Stack(2))
+		}
+		if err == nil {
+			err = admin_model.FinishMigrateTask(ctx, t)
+			if err == nil {
+				return
+			}
+			log.Error("FinishMigrateTask[%d] by DoerID[%d] to RepoID[%d] for OwnerID[%d] failed: %v", t.ID, t.DoerID, t.RepoID, t.OwnerID, err)
+		}
+		if t.Repo != nil {
+			migrations.WarnAndNotice("Failed to sync releases for %s: %v", t.Repo.FullName(), util.SanitizeErrorCredentialURLs(err))
+		}
+		failReleaseSyncTask(ctx, t, err)
+	}(graceful.GetManager().ShutdownContext())
+
+	if err = t.LoadRepo(ctx); err != nil {
+		return err
+	}
+	if err = t.LoadDoer(ctx); err != nil {
+		return err
+	}
+	if err = t.LoadOwner(ctx); err != nil {
+		return err
+	}
+
+	var opts *migration.MigrateOptions
+	opts, err = t.MigrateConfig()
+	if err != nil {
+		return err
+	}
+
+	pm := process.GetManager()
+	ctx, _, finished := pm.AddContext(graceful.GetManager().ShutdownContext(), fmt.Sprintf("SyncReleasesTask: %s/%s", t.Owner.Name, t.Repo.Name))
+	defer finished()
+
+	t.StartTime = timeutil.TimeStampNow()
+	t.Status = structs.TaskStatusRunning
+	if err = t.UpdateCols(ctx, "start_time", "status"); err != nil {
+		return err
+	}
+
+	if err = migrations.SyncRepositoryReleases(ctx, t.Repo, t.Doer, t.Owner.Name, *opts, nil); err != nil {
+		return util.SanitizeErrorCredentialURLs(err)
+	}
+	log.Trace("Releases synced [%d]: %s/%s", t.Repo.ID, t.Owner.Name, t.Repo.Name)
+	return nil
 }

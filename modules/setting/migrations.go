@@ -7,25 +7,28 @@ import "strings"
 
 // Migrations settings
 var Migrations = struct {
-	MaxAttempts        int
-	RetryBackoff       int
-	EgressMode         string
-	AllowedHostList    string
-	BlockedHostList    string
-	SkipTLSVerify      bool
-	SSHHostKeyChecking string
-	SSHCommand         string
+	MaxAttempts             int
+	RetryBackoff            int
+	ReleaseAssetConcurrency int
+	EgressMode              string
+	AllowedHostList         string
+	BlockedHostList         string
+	SkipTLSVerify           bool
+	SSHHostKeyChecking      string
+	SSHCommand              string
 }{
-	MaxAttempts:        3,
-	RetryBackoff:       3,
-	EgressMode:         "lax",
-	SSHHostKeyChecking: "accept-new",
+	MaxAttempts:             3,
+	RetryBackoff:            3,
+	ReleaseAssetConcurrency: 4,
+	EgressMode:              "lax",
+	SSHHostKeyChecking:      "accept-new",
 }
 
 func loadMigrationsFrom(rootCfg ConfigProvider) {
 	sec := rootCfg.Section("migrations")
 	Migrations.MaxAttempts = sec.Key("MAX_ATTEMPTS").MustInt(Migrations.MaxAttempts)
 	Migrations.RetryBackoff = sec.Key("RETRY_BACKOFF").MustInt(Migrations.RetryBackoff)
+	Migrations.ReleaseAssetConcurrency = max(1, sec.Key("RELEASE_ASSET_CONCURRENCY").MustInt(Migrations.ReleaseAssetConcurrency))
 
 	egressModeSet := sec.HasKey("EGRESS_MODE")
 	Migrations.EgressMode = normalizePolicyMode(sec.Key("EGRESS_MODE").String())
