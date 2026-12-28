@@ -17,7 +17,6 @@ import (
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/git/gitcmd"
 	"gitea.dev/modules/json"
-	"gitea.dev/modules/lfs"
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/structs"
@@ -97,20 +96,18 @@ func handleMigrateError(ctx *context.Context, owner *user_model.User, err error)
 }
 
 func handleMigrateRemoteAddrError(ctx *context.Context, err error, field string) {
-	if addrErr, ok := err.(*git.ErrInvalidCloneAddr); ok {
+	if msg, ok := util.ErrorTranslateHTML(err, ctx.Locale); ok {
+		ctx.JSONErrorWithField(msg, field)
+	} else if addrErr, ok := err.(*git.ErrInvalidCloneAddr); ok {
 		switch {
 		case addrErr.IsProtocolInvalid:
 			ctx.JSONErrorWithField(ctx.Tr("repo.mirror_address_protocol_invalid"), field)
+		case addrErr.IsAuthNotSupported:
+			ctx.JSONErrorWithField(ctx.Tr("repo.migrate.ssh_auth_not_supported"), field)
 		case addrErr.IsURLError:
 			ctx.JSONErrorWithField(ctx.Tr("form.url_error", addrErr.Host), field)
 		case addrErr.IsPermissionDenied:
-			if addrErr.LocalPath {
-				ctx.JSONErrorWithField(ctx.Tr("repo.migrate.permission_denied"), field)
-			} else {
-				ctx.JSONErrorWithField(ctx.Tr("repo.migrate.permission_denied_blocked"), field)
-			}
-		case addrErr.IsInvalidPath:
-			ctx.JSONErrorWithField(ctx.Tr("repo.migrate.invalid_local_path"), field)
+			ctx.JSONErrorWithField(ctx.Tr("repo.migrate.permission_denied_blocked"), field)
 		default:
 			log.Error("Error whilst updating url: %v", err)
 			ctx.JSONErrorWithField(ctx.Tr("form.url_error", "unknown"), field)
@@ -142,33 +139,41 @@ func MigratePost(ctx *context.Context) {
 		return
 	}
 
+	serviceType := form.Service
+	if serviceType == structs.PlainGitService {
+		if detected := migrations.DetectGitServiceType(form.CloneAddr); detected != structs.PlainGitService {
+			serviceType = detected
+		}
+	}
+
 	remoteAddr, err := git.ParseRemoteAddr(form.CloneAddr, form.AuthUsername, form.AuthPassword)
 	if err == nil {
-		err = migrations.IsMigrateURLAllowedForService(remoteAddr, form.Service, ctx.Doer)
+		err = migrations.IsMigrateURLAllowedForService(remoteAddr, serviceType)
 	}
 	if err != nil {
 		handleMigrateRemoteAddrError(ctx, err, "clone_addr")
+		return
+	}
+	originalURL, _ := util.SanitizeURL(remoteAddr)
+
+	useOwnerSSHKey, err := repo_service.UseOwnerSSHKey(ctx, ctx.Doer, ctxUser, remoteAddr)
+	if err != nil {
+		ctx.JSONErrorAuto(err)
 		return
 	}
 
 	form.LFS = form.LFS && setting.LFS.StartServer
 
 	if form.LFS && len(form.LFSEndpoint) > 0 {
-		ep := lfs.DetermineEndpoint("", form.LFSEndpoint)
-		if ep == nil {
-			ctx.JSONErrorWithField(ctx.Tr("repo.migrate.invalid_lfs_endpoint"), "lfs_endpoint")
-			return
-		}
-		err = migrations.IsMigrateURLAllowed(ep.String(), ctx.Doer)
-		if err != nil {
+		if err := migrations.IsLFSEndpointAllowed(form.LFSEndpoint); err != nil {
 			handleMigrateRemoteAddrError(ctx, err, "lfs_endpoint")
 			return
 		}
 	}
 
 	opts := migrations.MigrateOptions{
-		OriginalURL:    form.CloneAddr,
-		GitServiceType: form.Service,
+		OriginalURL:    originalURL,
+		GitServiceType: serviceType,
 		CloneAddr:      remoteAddr,
 		RepoName:       form.RepoName,
 		Description:    form.Description,
@@ -179,6 +184,7 @@ func MigratePost(ctx *context.Context) {
 		AuthUsername:   form.AuthUsername,
 		AuthPassword:   form.AuthPassword,
 		AuthToken:      form.AuthToken,
+		UseOwnerSSHKey: useOwnerSSHKey,
 		Wiki:           form.Wiki,
 		Issues:         form.Issues,
 		Milestones:     form.Milestones,
@@ -187,13 +193,16 @@ func MigratePost(ctx *context.Context) {
 		PullRequests:   form.PullRequests,
 		Releases:       form.Releases,
 	}
+	if serviceType != form.Service {
+		opts.Releases = true // a detected forge has a release API; plain Git only produces tag releases
+	}
 	if opts.Mirror {
 		opts.Issues = false
 		opts.Milestones = false
 		opts.Labels = false
 		opts.Comments = false
 		opts.PullRequests = false
-		opts.Releases = false
+		opts.Releases = true // mirrors always pull their releases, and later syncs keep them updated
 	}
 	if form.Service == structs.CodeCommitService {
 		opts.AWSAccessKeyID = form.AWSAccessKeyID

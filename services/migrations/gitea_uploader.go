@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -37,6 +38,8 @@ import (
 	"gitea.dev/services/gitdiff"
 	"gitea.dev/services/pull"
 	repo_service "gitea.dev/services/repository"
+
+	"golang.org/x/sync/errgroup"
 )
 
 var _ base.Uploader = &GiteaLocalUploader{}
@@ -52,7 +55,6 @@ type GiteaLocalUploader struct {
 	milestones     map[string]int64
 	issues         map[int64]*issues_model.Issue
 	gitRepo        *git.Repository
-	prHeadCache    map[string]string
 	sameApp        bool
 	userMap        map[int64]int64 // external user id mapping to user id
 	prCache        map[int64]*issues_model.PullRequest
@@ -63,15 +65,14 @@ type GiteaLocalUploader struct {
 // NewGiteaLocalUploader creates a gitea Uploader via gitea API v1
 func NewGiteaLocalUploader(_ context.Context, doer *user_model.User, repoOwner, repoName string) *GiteaLocalUploader {
 	return &GiteaLocalUploader{
-		doer:        doer,
-		repoOwner:   repoOwner,
-		repoName:    repoName,
-		labels:      make(map[string]*issues_model.Label),
-		milestones:  make(map[string]int64),
-		issues:      make(map[int64]*issues_model.Issue),
-		prHeadCache: make(map[string]string),
-		userMap:     make(map[int64]int64),
-		prCache:     make(map[int64]*issues_model.PullRequest),
+		doer:       doer,
+		repoOwner:  repoOwner,
+		repoName:   repoName,
+		labels:     make(map[string]*issues_model.Label),
+		milestones: make(map[string]int64),
+		issues:     make(map[int64]*issues_model.Issue),
+		userMap:    make(map[int64]int64),
+		prCache:    make(map[int64]*issues_model.PullRequest),
 	}
 }
 
@@ -136,6 +137,7 @@ func (g *GiteaLocalUploader) CreateRepo(ctx context.Context, repo *base.Reposito
 		Wiki:           opts.Wiki,
 		Releases:       opts.Releases, // if didn't get releases, then sync them from tags
 		MirrorInterval: opts.MirrorInterval,
+		UseOwnerSSHKey: opts.UseOwnerSSHKey,
 	}, getMigrationHTTPClient().Transport)
 
 	g.sameApp = strings.HasPrefix(repo.OriginalURL, setting.AppURL)
@@ -265,118 +267,259 @@ func (g *GiteaLocalUploader) CreateLabels(ctx context.Context, labels ...*base.L
 
 // CreateReleases creates releases
 func (g *GiteaLocalUploader) CreateReleases(ctx context.Context, releases ...*base.Release) error {
-	rels := make([]*repo_model.Release, 0, len(releases))
+	return g.syncReleases(ctx, false, releases...)
+}
+
+// UpsertReleases creates releases and updates the existing ones matched by tag name.
+func (g *GiteaLocalUploader) UpsertReleases(ctx context.Context, releases ...*base.Release) error {
+	return g.syncReleases(ctx, true, releases...)
+}
+
+func (g *GiteaLocalUploader) syncReleases(ctx context.Context, upsert bool, releases ...*base.Release) error {
+	createRels := make([]*repo_model.Release, 0, len(releases))
 	for _, release := range releases {
-		if release.Created.IsZero() {
-			if !release.Published.IsZero() {
-				release.Created = release.Published
-			} else {
-				release.Created = time.Now()
+		rel, err := g.buildRelease(ctx, release)
+		if err != nil {
+			return err
+		}
+		if upsert && rel.TagName == "" {
+			log.Warn("Skipped release %q without a valid tag", release.Name)
+			continue
+		}
+
+		var existing *repo_model.Release
+		if upsert {
+			existing, err = repo_model.GetRelease(ctx, g.repo.ID, rel.TagName)
+			if err != nil {
+				if !repo_model.IsErrReleaseNotExist(err) {
+					return err
+				}
+				existing = nil
 			}
 		}
 
-		// SECURITY: The TagName must be a valid git ref
-		if release.TagName != "" && !git.IsValidRefPattern(release.TagName) {
-			release.TagName = ""
-		}
-
-		// SECURITY: The TargetCommitish must be a valid git ref
-		if release.TargetCommitish != "" && !git.IsValidRefPattern(release.TargetCommitish) {
-			release.TargetCommitish = ""
-		}
-
-		publishedAt := util.Iif(release.Published.IsZero(), release.Created, release.Published)
-
-		rel := repo_model.Release{
-			RepoID:        g.repo.ID,
-			TagName:       release.TagName,
-			LowerTagName:  strings.ToLower(release.TagName),
-			Target:        release.TargetCommitish,
-			Title:         release.Name,
-			Note:          release.Body,
-			IsDraft:       release.Draft,
-			IsPrerelease:  release.Prerelease,
-			IsTag:         false,
-			CreatedUnix:   timeutil.TimeStamp(release.Created.Unix()),
-			PublishedUnix: util.Iif(release.Draft, 0, timeutil.TimeStamp(publishedAt.Unix())),
-		}
-
-		if err := g.remapUser(ctx, release, &rel); err != nil {
+		if err := g.buildReleaseAttachments(ctx, release, rel, existing); err != nil {
 			return err
 		}
 
-		// calc NumCommits if possible
-		if rel.TagName != "" {
-			commit, err := g.gitRepo.GetTagCommit(ctx, rel.TagName)
-			if !git.IsErrNotExist(err) {
-				if err != nil {
-					return fmt.Errorf("GetTagCommit[%v]: %w", rel.TagName, err)
-				}
-				rel.Sha1 = commit.ID.String()
-				rel.NumCommits, err = git.CommitsCountOfCommit(ctx, g.repo, commit.ID.String())
-				if err != nil {
-					return fmt.Errorf("CommitsCount: %w", err)
-				}
-				rel.CreatedUnix = timeutil.TimeStamp(commit.Committer.When.Unix()) // dated by its commit like createTag, which re-dates it on every edit anyway
+		if existing != nil {
+			if err := g.updateRelease(ctx, existing, rel); err != nil {
+				return err
 			}
+		} else {
+			createRels = append(createRels, rel)
+		}
+		if release.Latest {
+			g.latestRelease = rel
+		}
+	}
+	if len(createRels) == 0 {
+		return nil
+	}
+	return repo_model.InsertReleases(ctx, createRels...)
+}
+
+func (g *GiteaLocalUploader) buildRelease(ctx context.Context, release *base.Release) (*repo_model.Release, error) {
+	if release.Created.IsZero() {
+		if !release.Published.IsZero() {
+			release.Created = release.Published
+		} else {
+			release.Created = time.Now()
+		}
+	}
+
+	// SECURITY: The TagName must be a valid git ref
+	if release.TagName != "" && !git.IsValidRefPattern(release.TagName) {
+		release.TagName = ""
+	}
+
+	// SECURITY: The TargetCommitish must be a valid git ref
+	if release.TargetCommitish != "" && !git.IsValidRefPattern(release.TargetCommitish) {
+		release.TargetCommitish = ""
+	}
+
+	publishedAt := util.Iif(release.Published.IsZero(), release.Created, release.Published)
+
+	rel := &repo_model.Release{
+		RepoID:        g.repo.ID,
+		TagName:       release.TagName,
+		Target:        release.TargetCommitish,
+		Title:         release.Name,
+		Note:          release.Body,
+		IsDraft:       release.Draft,
+		IsPrerelease:  release.Prerelease,
+		IsTag:         false,
+		CreatedUnix:   timeutil.TimeStamp(release.Created.Unix()),
+		PublishedUnix: util.Iif(release.Draft, 0, timeutil.TimeStamp(publishedAt.Unix())),
+	}
+
+	if err := g.remapUser(ctx, release, rel); err != nil {
+		return nil, err
+	}
+
+	// calc NumCommits if possible
+	if rel.TagName != "" {
+		commit, err := g.gitRepo.GetTagCommit(ctx, rel.TagName)
+		if !git.IsErrNotExist(err) {
+			if err != nil {
+				return nil, fmt.Errorf("GetTagCommit[%v]: %w", rel.TagName, err)
+			}
+			rel.Sha1 = commit.ID.String()
+			rel.NumCommits, err = git.CommitsCountOfCommit(ctx, g.repo, commit.ID.String())
+			if err != nil {
+				return nil, fmt.Errorf("CommitsCount: %w", err)
+			}
+			rel.CreatedUnix = timeutil.TimeStamp(commit.Committer.When.Unix()) // dated by its commit like createTag, which re-dates it on every edit anyway
+		}
+	}
+	return rel, nil
+}
+
+func (g *GiteaLocalUploader) buildReleaseAttachments(ctx context.Context, release *base.Release, rel, existing *repo_model.Release) error {
+	existingAssets := make(map[string]*repo_model.Attachment)
+	if existing != nil {
+		if err := repo_model.GetReleaseAttachments(ctx, existing); err != nil {
+			return err
+		}
+		for _, attach := range existing.Attachments {
+			existingAssets[attach.Name] = attach
+		}
+	}
+
+	type pendingAsset struct {
+		index  int
+		asset  *base.ReleaseAsset
+		attach *repo_model.Attachment
+	}
+	attachments := make([]*repo_model.Attachment, len(release.Assets))
+	pending := make([]pendingAsset, 0, len(release.Assets))
+	for i, asset := range release.Assets {
+		// Keep unchanged assets, so syncing a mirror does not download every asset again
+		if old, ok := existingAssets[asset.Name]; ok && *asset.Size > 0 && old.Size == int64(*asset.Size) {
+			old.DownloadCount = int64(*asset.DownloadCount)
+			attachments[i] = old
+			continue
 		}
 
-		for _, asset := range release.Assets {
-			if asset.Created.IsZero() {
-				if !asset.Updated.IsZero() {
-					asset.Created = asset.Updated
-				} else {
-					asset.Created = release.Created
-				}
+		if asset.Created.IsZero() {
+			if !asset.Updated.IsZero() {
+				asset.Created = asset.Updated
+			} else {
+				asset.Created = release.Created
 			}
-			attach := repo_model.Attachment{
-				UUID:          uuid.New().String(),
-				RepoID:        g.repo.ID,
-				Name:          asset.Name,
-				DownloadCount: int64(*asset.DownloadCount),
-				Size:          int64(*asset.Size),
-				CreatedUnix:   timeutil.TimeStamp(asset.Created.Unix()),
+		}
+		attach := &repo_model.Attachment{
+			UUID:          uuid.New().String(),
+			RepoID:        g.repo.ID,
+			Name:          asset.Name,
+			DownloadCount: int64(*asset.DownloadCount),
+			Size:          int64(*asset.Size),
+			CreatedUnix:   timeutil.TimeStamp(asset.Created.Unix()),
+		}
+		attachments[i] = attach
+		pending = append(pending, pendingAsset{index: i, asset: asset, attach: attach})
+	}
+
+	skipped := make([]bool, len(release.Assets))
+	eg, gctx := errgroup.WithContext(ctx)
+	eg.SetLimit(max(1, setting.Migrations.ReleaseAssetConcurrency))
+	for _, item := range pending {
+		eg.Go(func() error {
+			if err := gctx.Err(); err != nil {
+				return err
 			}
 
 			// SECURITY: We cannot check the DownloadURL and DownloadFunc are safe here
 			// ... we must assume that they are safe and simply download the attachment
 			var rc io.ReadCloser
 			var err error
-			if asset.DownloadFunc != nil {
-				rc, err = asset.DownloadFunc()
-			} else if asset.DownloadURL != nil {
+			if item.asset.DownloadFunc != nil {
+				rc, err = item.asset.DownloadFunc()
+			} else if item.asset.DownloadURL != nil {
 				// asset.DownloadURL maybe a local file
 				// use the migration client so the fetch (including any redirect) is
 				// validated against the migration host allow/block list
-				rc, err = uri.OpenWithClient(*asset.DownloadURL, getMigrationHTTPClient())
+				rc, err = uri.OpenWithClient(*item.asset.DownloadURL, getMigrationHTTPClient())
 			}
 			if err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
-				WarnAndNotice("Skipped asset %s of release %s: %v", asset.Name, release.TagName, err)
-				continue
+				WarnAndNotice("Skipped asset %s of release %s: %v", item.asset.Name, release.TagName, err)
+				skipped[item.index] = true
+				return nil
 			}
 			if rc != nil {
+				if err := gctx.Err(); err != nil {
+					rc.Close()
+					return err
+				}
 				hasher := sha256.New()
-				attach.Size, err = storage.Attachments.Save(attach.RelativePath(), io.TeeReader(rc, hasher), util.Iif(*asset.Size > 0, int64(*asset.Size), -1)) // GitLab links and Forgejo external links report no size
+				item.attach.Size, err = storage.Attachments.Save(item.attach.RelativePath(), io.TeeReader(rc, hasher), util.Iif(*item.asset.Size > 0, int64(*item.asset.Size), -1)) // GitLab links and Forgejo external links report no size
 				rc.Close()
 				if err != nil {
-					return fmt.Errorf("release %s asset %s: %w", release.TagName, asset.Name, err)
+					return fmt.Errorf("release %s asset %s: %w", release.TagName, item.asset.Name, err)
 				}
-				attach.HashSHA256 = hex.EncodeToString(hasher.Sum(nil))
+				item.attach.HashSHA256 = hex.EncodeToString(hasher.Sum(nil))
 			}
-
-			rel.Attachments = append(rel.Attachments, &attach)
+			return nil
+		})
+	}
+	if err := eg.Wait(); err != nil {
+		return err
+	}
+	for i, attach := range attachments {
+		if attach != nil && !skipped[i] {
+			rel.Attachments = append(rel.Attachments, attach)
 		}
+	}
+	return nil
+}
 
-		rels = append(rels, &rel)
-		if release.Latest {
-			g.latestRelease = &rel
+func (g *GiteaLocalUploader) updateRelease(ctx context.Context, existing, rel *repo_model.Release) error {
+	kept := make(map[int64]struct{}, len(rel.Attachments))
+	for _, attach := range rel.Attachments {
+		if attach.ID != 0 {
+			kept[attach.ID] = struct{}{}
+		}
+	}
+	stale := make([]*repo_model.Attachment, 0, len(existing.Attachments))
+	for _, attach := range existing.Attachments {
+		if _, ok := kept[attach.ID]; !ok {
+			stale = append(stale, attach)
 		}
 	}
 
-	return repo_model.InsertReleases(ctx, rels...)
+	rel.ID = existing.ID
+	if err := db.WithTx(ctx, func(ctx context.Context) error {
+		if _, err := repo_model.DeleteAttachments(ctx, stale, false); err != nil {
+			return err
+		}
+		if _, err := db.GetEngine(ctx).ID(rel.ID).AllCols().NoAutoTime().Update(rel); err != nil {
+			return err
+		}
+		for _, attach := range rel.Attachments {
+			attach.ReleaseID = rel.ID
+			if attach.ID == 0 {
+				if _, err := db.GetEngine(ctx).NoAutoTime().Insert(attach); err != nil {
+					return err
+				}
+			} else if _, err := db.GetEngine(ctx).ID(attach.ID).Cols("download_count").Update(attach); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	// Remove the files only after the rows are committed to keep the old assets on failure
+	for _, attach := range stale {
+		if err := storage.Attachments.Delete(attach.RelativePath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Warn("Failed to delete release asset %s: %v", attach.RelativePath(), err)
+		}
+	}
+	return nil
 }
 
 // SyncTags syncs releases with tags in the database
@@ -391,11 +534,6 @@ func (g *GiteaLocalUploader) SyncTags(ctx context.Context) error {
 		return err
 	}
 	return repo_model.SetLatestReleaseID(ctx, g.repo, g.latestRelease.ID)
-}
-
-func (g *GiteaLocalUploader) SyncBranches(ctx context.Context) error {
-	_, _, err := repo_module.SyncRepoBranchesWithRepo(ctx, g.repo, g.gitRepo, g.doer.ID)
-	return err
 }
 
 // CreateIssues creates issues
@@ -678,89 +816,28 @@ func (g *GiteaLocalUploader) updateGitForPullRequest(ctx context.Context, pr *ba
 
 	head = "unknown repository"
 	if pr.IsForkPullRequest() && pr.State != "closed" {
-		// OK we want to fetch the current head as a branch from its CloneURL
-
-		// 1. Is there a head clone URL available?
-		// 2. Is there a head ref available?
 		if pr.Head.CloneURL == "" || pr.Head.Ref == "" {
 			return head, nil
 		}
+		head = git.SanitizeRefPattern(pr.Head.OwnerName + "/" + pr.Head.Ref)
 
 		// ... the head commit may already be in the repository (e.g. fetched by the mirror clone as a hidden
 		// pull request ref), then no remote is needed and a private fork does not need credentials either
-		headIsLocal := pr.Head.SHA != "" && g.commitExists(ctx, pr.Head.SHA)
-
-		// 3. We need to create a remote for this clone url
-		// ... maybe we already have a name for this remote
-		remote, ok := g.prHeadCache[pr.Head.CloneURL+":"]
-		if !ok && !headIsLocal {
-			// ... let's try ownername as a reasonable name
-			remote = pr.Head.OwnerName
-			if !git.IsValidRefPattern(remote) {
-				// ... let's try something less nice
-				remote = "head-pr-" + strconv.FormatInt(pr.Number, 10)
-			}
-			// ... now add the remote
-			if err := g.gitRepo.AddRemote(ctx, remote, pr.Head.CloneURL, true); err != nil {
-				log.Error("PR #%d in %s/%s AddRemote[%s] failed: %v", pr.Number, g.repoOwner, g.repoName, remote, err)
+		if pr.Head.SHA == "" || !g.commitExists(ctx, pr.Head.SHA) {
+			if err := fetchForkPullHead(ctx, g.gitRepo, pr); err != nil {
+				log.Error("PR #%d in %s/%s unable to fetch head: %v", pr.Number, g.repoOwner, g.repoName, err)
 				return head, nil
 			}
-			g.prHeadCache[pr.Head.CloneURL+":"] = remote
 		}
 
-		// 4. Check if we already have this ref?
-		localRef, ok := g.prHeadCache[pr.Head.CloneURL+":"+pr.Head.Ref]
-		if !ok {
-			// ... We would normally name this migrated branch as <OwnerName>/<HeadRef> but we need to ensure that is safe
-			localRef = git.SanitizeRefPattern(pr.Head.OwnerName + "/" + pr.Head.Ref)
-
-			// ... Now we must assert that this does not exist
-			if g.gitRepo.IsBranchExist(ctx, localRef) {
-				localRef = "head-pr-" + strconv.FormatInt(pr.Number, 10) + "/" + localRef
-				i := 0
-				for g.gitRepo.IsBranchExist(ctx, localRef) {
-					if i > 5 {
-						// ... We tried, we really tried but this is just a seriously unfriendly repo
-						return head, nil
-					}
-					// OK just try some uuids!
-					localRef = git.SanitizeRefPattern("head-pr-" + strconv.FormatInt(pr.Number, 10) + uuid.New().String())
-					i++
-				}
-			}
-
-			if headIsLocal {
-				if err = git.UpdateRef(ctx, g.repo, git.BranchPrefix+localRef, pr.Head.SHA); err != nil {
-					log.Error("Creating branch %s for PR #%d in %s/%s failed: %v", localRef, pr.Number, g.repoOwner, g.repoName, err)
-					return head, nil
-				}
-			} else {
-				fetchArg := pr.Head.Ref + ":" + git.BranchPrefix + localRef
-				if strings.HasPrefix(fetchArg, "-") {
-					fetchArg = git.BranchPrefix + fetchArg
-				}
-
-				_, _, err = gitcmd.NewCommand("fetch", "--no-tags").AddDashesAndList(remote, fetchArg).WithRepo(g.repo).RunStdString(ctx)
-				if err != nil {
-					log.Error("Fetch branch from %s failed: %v", pr.Head.CloneURL, err)
-					return head, nil
-				}
-			}
-			g.prHeadCache[pr.Head.CloneURL+":"+pr.Head.Ref] = localRef
-			head = localRef
-		}
-
-		// 5. Now if pr.Head.SHA == "" we should recover this to the head of this branch
 		if pr.Head.SHA == "" {
-			headSha, err := g.gitRepo.GetBranchCommitID(ctx, localRef)
+			headSha, err := g.gitRepo.GetRefCommitID(ctx, pr.GetGitHeadRefName())
 			if err != nil {
 				log.Error("unable to get head SHA of local head for PR #%d from %s in %s/%s. Error: %v", pr.Number, pr.Head.Ref, g.repoOwner, g.repoName, err)
 				return head, nil
 			}
 			pr.Head.SHA = headSha
-		}
-
-		if err = git.UpdateRef(ctx, g.repo, pr.GetGitHeadRefName(), pr.Head.SHA); err != nil {
+		} else if err = git.UpdateRef(ctx, g.repo, pr.GetGitHeadRefName(), pr.Head.SHA); err != nil {
 			return "", err
 		}
 
@@ -872,6 +949,7 @@ func (g *GiteaLocalUploader) newPullRequest(ctx context.Context, pr *base.PullRe
 		MergeBase:  pr.Base.SHA,
 		Index:      pr.Number,
 		HasMerged:  pr.Merged,
+		Flow:       util.Iif(pr.HasUntrustedHead(), issues_model.PullRequestFlowAGit, issues_model.PullRequestFlowGithub), // Actions identifies agit heads by the PR flow.
 
 		Issue: &issue,
 	}

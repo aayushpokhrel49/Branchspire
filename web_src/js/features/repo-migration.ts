@@ -9,18 +9,23 @@ export const initRepoMigration = () => registerGlobalInitFunc('initGitMigrateFor
   const pass = elForm.querySelector<HTMLInputElement>('input[name="auth_password"]');
   const token = elForm.querySelector<HTMLInputElement>('input[name="auth_token"]');
   const mirror = elForm.querySelector<HTMLInputElement>('input[name="mirror"]');
+  const releases = elForm.querySelector<HTMLInputElement>('input[name="releases"]');
   const lfs = elForm.querySelector<HTMLInputElement>('input[name="lfs"]');
   const lfsSettings = elForm.querySelector<HTMLElement>('#lfs_settings');
   const lfsEndpoint = elForm.querySelector<HTMLElement>('#lfs_endpoint');
   const items = elForm.querySelectorAll<HTMLInputElement>('#migrate_items input[type=checkbox]');
 
   checkItems(Number(service.value) !== 1); // 1 = plain git service
+  if (mirror?.checked && releases) releases.checked = true;
   setLFSSettingsVisibility();
 
   user?.addEventListener('input', () => checkItems(false));
   pass?.addEventListener('input', () => checkItems(false));
   token?.addEventListener('input', () => checkItems(true));
-  mirror?.addEventListener('change', () => checkItems(true));
+  mirror?.addEventListener('change', () => {
+    if (mirror.checked && releases) releases.checked = true; // mirrors always sync releases
+    checkItems(true);
+  });
   elForm.querySelector('#lfs_settings_show')?.addEventListener('click', (e) => {
     e.preventDefault();
     e.stopPropagation();
@@ -29,6 +34,21 @@ export const initRepoMigration = () => registerGlobalInitFunc('initGitMigrateFor
   lfs?.addEventListener('change', setLFSSettingsVisibility);
 
   const elCloneAddr = elForm.querySelector<HTMLInputElement>('input[name="clone_addr"]');
+  const sshKeyField = elForm.querySelector<HTMLElement>('.ssh-key-field');
+  if (sshKeyField) {
+    const userPassFields = elForm.querySelectorAll<HTMLElement>('.auth-userpass-field');
+    const updateSSHFields = () => {
+      const isSSH = isSSHURL(elCloneAddr!.value.trim());
+      if (isSSH) {
+        user!.value = '';
+        pass!.value = '';
+      }
+      toggleElem(userPassFields, !isSSH);
+      toggleElem(sshKeyField, isSSH);
+    };
+    elCloneAddr!.addEventListener('input', updateSSHFields);
+    updateSSHFields();
+  }
   const elRepoName = elForm.querySelector<HTMLInputElement>('input[name="repo_name"]');
   if (elCloneAddr && elRepoName) {
     let repoNameChanged = false;
@@ -73,3 +93,10 @@ export const initRepoMigration = () => registerGlobalInitFunc('initGitMigrateFor
     hideElem(lfsEndpoint!);
   }
 });
+
+// same rules as giturl.IsSSH
+function isSSHURL(url: string): boolean {
+  if (url.includes('://')) return url.toLowerCase().startsWith('ssh://');
+  const at = url.indexOf('@'), colon = url.indexOf(':');
+  return at !== -1 && colon > at && !url.slice(0, colon).includes('/');
+}

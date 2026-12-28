@@ -96,11 +96,11 @@ func GetRepoContributors(ctx context.Context, cacheStore cache.StringCache, repo
 }
 
 func generateRepoContributors(ctx context.Context, repo *repo_model.Repository, revision string) (*RepoContributorList, error) {
-	gitRepo, closer, err := git.RepositoryFromContextOrOpen(ctx, repo)
+	gitRepo, err := git.OpenRepository(ctx, repo)
 	if err != nil {
 		return nil, fmt.Errorf("generateRepoContributors: open repository: %w", err)
 	}
-	defer closer.Close()
+	defer gitRepo.Close()
 
 	authors, err := readRepoContributorAuthors(ctx, gitRepo, revision)
 	if err != nil {

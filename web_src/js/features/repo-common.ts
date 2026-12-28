@@ -1,41 +1,9 @@
-import {queryElems, toggleElem} from '../utils/dom.ts';
-import {errorMessage} from '../modules/errors.ts';
-import {POST} from '../modules/fetch.ts';
-import {showErrorToast} from '../modules/toast.ts';
-import {sleep} from '../utils.ts';
+import {toggleElem} from '../utils/dom.ts';
 import RepoActivityTopAuthors from '../components/RepoActivityTopAuthors.vue';
 import {createApp} from 'vue';
 import {createTippy} from '../modules/tippy.ts';
 import {localUserSettings} from '../modules/user-settings.ts';
 import {registerGlobalInitFunc} from '../modules/observer.ts';
-
-async function onDownloadArchive(e: Event) {
-  e.preventDefault();
-  // there are many places using the "archive-link", eg: the dropdown on the repo code page, the release list
-  const el = (e.target as HTMLElement).closest<HTMLAnchorElement>('a.archive-link[href]')!;
-  const targetLoading = el.closest('.ui.dropdown') ?? el;
-  targetLoading.classList.add('is-loading', 'loading-icon-2px');
-  try {
-    for (let tryCount = 0; ;tryCount++) {
-      const response = await POST(el.href);
-      if (!response.ok) throw new Error(`Invalid server response: ${response.status}`);
-
-      const data = await response.json();
-      if (data.complete) break;
-      await sleep(Math.min((tryCount + 1) * 750, 2000));
-    }
-    window.location.assign(el.href); // the archive is ready, start real downloading
-  } catch (e) {
-    console.error(e);
-    showErrorToast(`Failed to download the archive: ${errorMessage(e)}`, {duration: 2500});
-  } finally {
-    targetLoading.classList.remove('is-loading', 'loading-icon-2px');
-  }
-}
-
-export function initRepoArchiveLinks() {
-  queryElems(document, 'a.archive-link[href]', (el) => el.addEventListener('click', onDownloadArchive));
-}
 
 export function initRepoActivityTopAuthorsChart() {
   const el = document.querySelector('#repo-activity-top-authors-chart');
@@ -59,12 +27,10 @@ function initRepoCloneButtonsCombo(parent: Element) {
 
   const tabHttps = parent.querySelector('.repo-clone-https');
   const tabSsh = parent.querySelector('.repo-clone-ssh');
-  const tabCliEl = parent.querySelector<HTMLElement>('.repo-clone-cli');
-  // the CLI tab is hidden for now, so don't let a stored preference select it
-  const tabCli = tabCliEl && getComputedStyle(tabCliEl).display !== 'none' ? tabCliEl : null;
+  const tabCli = parent.querySelector('.repo-clone-cli');
   const listOpenWithEditorApps = parent.querySelector('.repo-clone-with-apps');
 
-  // not every tab exists in every panel, eg: the admin may disable HTTP/SSH, and the empty repo page has no Gitea CLI tab
+  // not every tab exists in every panel, eg: the admin may disable HTTP/SSH, and the empty repo page has no BranchSpire CLI tab
   const tabByScheme: Record<string, Element | null> = {https: tabHttps, ssh: tabSsh, cli: tabCli};
   const updateClonePanelUi = function() {
     let scheme = localUserSettings.getString('repo-clone-protocol');
@@ -78,7 +44,7 @@ function initRepoCloneButtonsCombo(parent: Element) {
     const isCli = scheme === 'cli';
 
     if (listOpenWithEditorApps) {
-      toggleElem(listOpenWithEditorApps, !isCli); // don't show the "Open with editor apps" list when "Gitea CLI" clone is selected
+      toggleElem(listOpenWithEditorApps, !isCli); // don't show the "Open with editor apps" list when "BranchSpire CLI" clone is selected
     }
 
     if (tabHttps) {

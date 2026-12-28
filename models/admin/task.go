@@ -114,9 +114,9 @@ func (task *Task) UpdateCols(ctx context.Context, cols ...string) error {
 	return err
 }
 
-// MigrateConfig returns task config when migrate repository
+// MigrateConfig returns task config when migrate repository or sync releases
 func (task *Task) MigrateConfig() (*migration.MigrateOptions, error) {
-	if task.Type == structs.TaskTypeMigrateRepo {
+	if task.Type == structs.TaskTypeMigrateRepo || task.Type == structs.TaskTypeSyncReleases {
 		var opts migration.MigrateOptions
 		err := json.Unmarshal([]byte(task.PayloadContent), &opts)
 		if err != nil {
@@ -188,15 +188,11 @@ func CreateTask(ctx context.Context, task *Task) error {
 	return db.Insert(ctx, task)
 }
 
-// FinishMigrateTask updates database when migrate task finished
-func FinishMigrateTask(ctx context.Context, task *Task) error {
-	task.Status = structs.TaskStatusFinished
-	task.EndTime = timeutil.TimeStampNow()
-
+func cleanTaskPayload(task *Task) (string, error) {
 	// delete credentials when we're done, they're a liability.
 	conf, err := task.MigrateConfig()
 	if err != nil {
-		return err
+		return "", err
 	}
 	conf.AuthPassword = ""
 	conf.AuthToken = ""
@@ -208,10 +204,31 @@ func FinishMigrateTask(ctx context.Context, task *Task) error {
 	conf.AWSSecretAccessKeyEncrypted = ""
 	confBytes, err := json.Marshal(conf)
 	if err != nil {
+		return "", err
+	}
+	return string(confBytes), nil
+}
+
+// FinishMigrateTask updates database when migrate task finished
+func FinishMigrateTask(ctx context.Context, task *Task) error {
+	task.Status = structs.TaskStatusFinished
+	task.EndTime = timeutil.TimeStampNow()
+	payload, err := cleanTaskPayload(task)
+	if err != nil {
 		return err
 	}
-	task.PayloadContent = string(confBytes)
-
+	task.PayloadContent = payload
 	_, err = db.GetEngine(ctx).ID(task.ID).Cols("status", "end_time", "payload_content").Update(task)
+	return err
+}
+
+// ClearTaskCredentials removes stored credentials while keeping the task payload
+func ClearTaskCredentials(ctx context.Context, task *Task) error {
+	payload, err := cleanTaskPayload(task)
+	if err != nil {
+		return err
+	}
+	task.PayloadContent = payload
+	_, err = db.GetEngine(ctx).ID(task.ID).Cols("payload_content").Update(task)
 	return err
 }

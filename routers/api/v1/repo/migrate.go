@@ -18,7 +18,6 @@ import (
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/git/gitcmd"
 	"gitea.dev/modules/graceful"
-	"gitea.dev/modules/lfs"
 	"gitea.dev/modules/log"
 	base "gitea.dev/modules/migration"
 	"gitea.dev/modules/setting"
@@ -95,13 +94,27 @@ func Migrate(ctx *context.APIContext) {
 	}
 
 	gitServiceType := convert.ToGitServiceType(form.Service)
+	autoDetected := false
+	if gitServiceType == api.PlainGitService {
+		if detected := migrations.DetectGitServiceType(form.CloneAddr); detected != api.PlainGitService {
+			gitServiceType = detected
+			autoDetected = true
+		}
+	}
 
 	remoteAddr, err := git.ParseRemoteAddr(form.CloneAddr, form.AuthUsername, form.AuthPassword)
 	if err == nil {
-		err = migrations.IsMigrateURLAllowedForService(remoteAddr, gitServiceType, ctx.Doer)
+		err = migrations.IsMigrateURLAllowedForService(remoteAddr, gitServiceType)
 	}
 	if err != nil {
 		handleRemoteAddrError(ctx, err)
+		return
+	}
+	originalURL, _ := util.SanitizeURL(remoteAddr)
+
+	useOwnerSSHKey, err := repo_service.UseOwnerSSHKey(ctx, ctx.Doer, repoOwner, remoteAddr)
+	if err != nil {
+		ctx.APIErrorAuto(err)
 		return
 	}
 
@@ -118,20 +131,14 @@ func Migrate(ctx *context.APIContext) {
 	form.LFS = form.LFS && setting.LFS.StartServer
 
 	if form.LFS && len(form.LFSEndpoint) > 0 {
-		ep := lfs.DetermineEndpoint("", form.LFSEndpoint)
-		if ep == nil {
-			ctx.APIErrorInternal(errors.New("the LFS endpoint is not valid"))
-			return
-		}
-		err = migrations.IsMigrateURLAllowed(ep.String(), ctx.Doer)
-		if err != nil {
+		if err := migrations.IsLFSEndpointAllowed(form.LFSEndpoint); err != nil {
 			handleRemoteAddrError(ctx, err)
 			return
 		}
 	}
 
 	opts := migrations.MigrateOptions{
-		OriginalURL:    form.CloneAddr,
+		OriginalURL:    originalURL,
 		CloneAddr:      remoteAddr,
 		RepoName:       form.RepoName,
 		Description:    form.Description,
@@ -142,6 +149,7 @@ func Migrate(ctx *context.APIContext) {
 		AuthUsername:   form.AuthUsername,
 		AuthPassword:   form.AuthPassword,
 		AuthToken:      form.AuthToken,
+		UseOwnerSSHKey: useOwnerSSHKey,
 		Wiki:           form.Wiki,
 		Issues:         form.Issues,
 		Milestones:     form.Milestones,
@@ -152,13 +160,16 @@ func Migrate(ctx *context.APIContext) {
 		GitServiceType: gitServiceType,
 		MirrorInterval: form.MirrorInterval,
 	}
+	if autoDetected {
+		opts.Releases = true // a detected forge has a release API; plain Git only produces tag releases
+	}
 	if opts.Mirror {
 		opts.Issues = false
 		opts.Milestones = false
 		opts.Labels = false
 		opts.Comments = false
 		opts.PullRequests = false
-		opts.Releases = false
+		opts.Releases = true // mirrors always pull their releases, and later syncs keep them updated
 	}
 	if gitServiceType == api.CodeCommitService {
 		opts.AWSAccessKeyID = form.AWSAccessKeyID
@@ -168,7 +179,7 @@ func Migrate(ctx *context.APIContext) {
 	createdRepo, err := repo_service.CreateRepositoryDirectly(ctx, ctx.Doer, repoOwner, repo_service.CreateRepoOptions{
 		Name:           opts.RepoName,
 		Description:    opts.Description,
-		OriginalURL:    form.CloneAddr,
+		OriginalURL:    opts.OriginalURL,
 		GitServiceType: gitServiceType,
 		IsPrivate:      opts.Private || setting.Repository.ForcePrivate,
 		IsMirror:       opts.Mirror,
@@ -253,20 +264,18 @@ func handleMigrateError(ctx *context.APIContext, repoOwner *user_model.User, err
 func handleRemoteAddrError(ctx *context.APIContext, err error) {
 	if addrErr, ok := err.(*git.ErrInvalidCloneAddr); ok {
 		switch {
+		case addrErr.IsProtocolInvalid:
+			ctx.APIError(http.StatusUnprocessableEntity, "The provided URL protocol is not supported for this service.")
+		case addrErr.IsAuthNotSupported:
+			ctx.APIError(http.StatusUnprocessableEntity, "Username and password are not supported for SSH addresses, authentication uses the managed SSH key.")
 		case addrErr.IsURLError:
 			ctx.APIError(http.StatusUnprocessableEntity, "The provided URL is invalid.")
 		case addrErr.IsPermissionDenied:
-			if addrErr.LocalPath {
-				ctx.APIError(http.StatusUnprocessableEntity, "You are not allowed to import local repositories.")
-			} else {
-				ctx.APIError(http.StatusUnprocessableEntity, "You can not import from disallowed hosts.")
-			}
-		case addrErr.IsInvalidPath:
-			ctx.APIError(http.StatusUnprocessableEntity, "Invalid local path, it does not exist or not a directory.")
+			ctx.APIError(http.StatusUnprocessableEntity, "You can not import from disallowed hosts.")
 		default:
 			ctx.APIErrorInternal(fmt.Errorf("unknown error type (ErrInvalidCloneAddr): %w", err))
 		}
 	} else {
-		ctx.APIErrorInternal(err)
+		ctx.APIErrorAuto(err)
 	}
 }

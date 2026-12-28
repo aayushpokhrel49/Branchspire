@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"path/filepath"
 	"slices"
 	"strings"
 
@@ -19,6 +18,8 @@ import (
 	"gitea.dev/modules/container"
 	"gitea.dev/modules/egress"
 	"gitea.dev/modules/git"
+	giturl "gitea.dev/modules/git/url"
+	"gitea.dev/modules/lfs"
 	"gitea.dev/modules/log"
 	base "gitea.dev/modules/migration"
 	"gitea.dev/modules/setting"
@@ -36,51 +37,39 @@ func RegisterDownloaderFactory(factory base.DownloaderFactory) {
 	factories = append(factories, factory)
 }
 
-// IsMigrateURLAllowedForService checks the URL like IsMigrateURLAllowed, and additionally rejects local paths
+// IsMigrateURLAllowedForService checks the URL like IsMigrateURLAllowed, and additionally rejects SSH
 // unless it is a plain git migration, because other services are accessed by their remote API.
-func IsMigrateURLAllowedForService(remoteURL string, serviceType structs.GitServiceType, doer *user_model.User) error {
+func IsMigrateURLAllowedForService(remoteURL string, serviceType structs.GitServiceType) error {
 	if serviceType != structs.PlainGitService {
-		if u, err := url.Parse(remoteURL); err == nil && (u.Scheme == "file" || u.Scheme == "") {
+		if u, err := giturl.ParseGitURL(remoteURL); err == nil && u.Scheme == "ssh" {
 			return &git.ErrInvalidCloneAddr{Host: remoteURL, IsProtocolInvalid: true}
 		}
 	}
-	return IsMigrateURLAllowed(remoteURL, doer)
+	return IsMigrateURLAllowed(remoteURL)
 }
 
 // IsMigrateURLAllowed checks if an URL is allowed to be migrated from
-func IsMigrateURLAllowed(remoteURL string, doer *user_model.User) error {
-	// Remote address can be HTTP/HTTPS/Git URL or local path.
+func IsMigrateURLAllowed(remoteURL string) error {
+	// Remote address can be HTTP/HTTPS/Git/SSH URL or SCP syntax, local paths are not supported.
 	u, err := url.Parse(remoteURL)
+	if gitURL, gitErr := giturl.ParseGitURL(remoteURL); gitErr == nil && gitURL.Scheme == "ssh" {
+		u, err = gitURL.URL, nil // url.Parse rejects SCP syntax
+	}
 	if err != nil {
 		return &git.ErrInvalidCloneAddr{IsURLError: true, Host: remoteURL}
-	}
-
-	if u.Scheme == "file" || u.Scheme == "" {
-		if !doer.CanImportLocal() {
-			return &git.ErrInvalidCloneAddr{Host: "<LOCAL_FILESYSTEM>", IsPermissionDenied: true, LocalPath: true}
-		}
-		isAbs := filepath.IsAbs(u.Host + u.Path)
-		if !isAbs {
-			return &git.ErrInvalidCloneAddr{Host: "<LOCAL_FILESYSTEM>", IsInvalidPath: true, LocalPath: true}
-		}
-		isDir, err := util.IsDir(u.Host + u.Path)
-		if err != nil {
-			log.Error("Unable to check if %s is a directory: %v", u.Host+u.Path, err)
-			return err
-		}
-		if !isDir {
-			return &git.ErrInvalidCloneAddr{Host: "<LOCAL_FILESYSTEM>", IsInvalidPath: true, LocalPath: true}
-		}
-
-		return nil
 	}
 
 	if u.Scheme == "git" && u.Port() != "" && (strings.Contains(remoteURL, "%0d") || strings.Contains(remoteURL, "%0a")) {
 		return &git.ErrInvalidCloneAddr{Host: u.Host, IsURLError: true}
 	}
 
-	if u.Opaque != "" || u.Scheme != "" && u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "git" {
+	if u.Opaque != "" || u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "git" && u.Scheme != "ssh" {
 		return &git.ErrInvalidCloneAddr{Host: u.Host, IsProtocolInvalid: true, IsPermissionDenied: true, IsURLError: true}
+	}
+
+	if u.Hostname() == "" { // "http:/path" has no host, the git URL parser reads it as a local path
+		u.User = nil
+		return &git.ErrInvalidCloneAddr{Host: u.String(), IsURLError: true}
 	}
 
 	if err := egress.NewMigrationPolicy().CheckHostIPs(u); err != nil {
@@ -89,14 +78,31 @@ func IsMigrateURLAllowed(remoteURL string, doer *user_model.User) error {
 	return nil
 }
 
+func IsLFSEndpointAllowed(endpoint string) error {
+	ep := lfs.DetermineEndpoint("", endpoint)
+	if ep == nil {
+		return util.ErrorWrapTranslatable(util.ErrUnprocessableContent, "repo.migrate.invalid_lfs_endpoint")
+	}
+	return IsMigrateURLAllowed(ep.String())
+}
+
 // MigrateRepository migrate repository according MigrateOptions
 func MigrateRepository(ctx context.Context, doer *user_model.User, ownerName string, opts base.MigrateOptions, messenger base.Messenger) (*repo_model.Repository, error) {
-	err := IsMigrateURLAllowedForService(opts.CloneAddr, opts.GitServiceType, doer)
+	return migrateRepositoryFromSource(ctx, doer, ownerName, opts, messenger, true)
+}
+
+// MigrateRepositoryWithoutReleases migrates the repository code and metadata without releases.
+func MigrateRepositoryWithoutReleases(ctx context.Context, doer *user_model.User, ownerName string, opts base.MigrateOptions, messenger base.Messenger) (*repo_model.Repository, error) {
+	return migrateRepositoryFromSource(ctx, doer, ownerName, opts, messenger, false)
+}
+
+func migrateRepositoryFromSource(ctx context.Context, doer *user_model.User, ownerName string, opts base.MigrateOptions, messenger base.Messenger, includeReleases bool) (*repo_model.Repository, error) {
+	err := IsMigrateURLAllowedForService(opts.CloneAddr, opts.GitServiceType)
 	if err != nil {
 		return nil, err
 	}
 	if opts.LFS && len(opts.LFSEndpoint) > 0 {
-		err := IsMigrateURLAllowed(opts.LFSEndpoint, doer)
+		err := IsMigrateURLAllowed(opts.LFSEndpoint)
 		if err != nil {
 			return nil, err
 		}
@@ -109,7 +115,7 @@ func MigrateRepository(ctx context.Context, doer *user_model.User, ownerName str
 	uploader := NewGiteaLocalUploader(ctx, doer, ownerName, opts.RepoName)
 	uploader.gitServiceType = opts.GitServiceType
 
-	if err := migrateRepository(ctx, doer, downloader, wrapGithubIssueRecoveryUploader(uploader, downloader), opts, messenger); err != nil {
+	if err := migrateRepositoryWithOptions(ctx, downloader, wrapGithubIssueRecoveryUploader(uploader, downloader), opts, messenger, includeReleases); err != nil {
 		if err1 := uploader.Rollback(); err1 != nil {
 			log.Error("rollback failed: %v", err1)
 		}
@@ -120,6 +126,42 @@ func MigrateRepository(ctx context.Context, doer *user_model.User, ownerName str
 		return nil, err
 	}
 	return uploader.repo, nil
+}
+
+// SyncRepositoryReleases syncs releases and tags of a repository from its source forge.
+func SyncRepositoryReleases(ctx context.Context, repo *repo_model.Repository, doer *user_model.User, ownerName string, opts base.MigrateOptions, messenger base.Messenger) error {
+	if !opts.Releases {
+		return nil
+	}
+	if err := IsMigrateURLAllowedForService(opts.CloneAddr, opts.GitServiceType); err != nil {
+		return err
+	}
+	downloader, err := newDownloader(ctx, ownerName, opts)
+	if err != nil {
+		return err
+	}
+
+	gitRepo, err := git.OpenRepository(ctx, repo)
+	if err != nil {
+		return err
+	}
+	defer gitRepo.Close()
+
+	uploader := NewGiteaLocalUploader(ctx, doer, ownerName, repo.Name)
+	uploader.repo = repo
+	uploader.gitRepo = gitRepo
+	uploader.gitServiceType = opts.GitServiceType
+	uploader.sameApp = strings.HasPrefix(repo.OriginalURL, setting.AppURL)
+
+	if messenger == nil {
+		messenger = base.NilMessenger
+	}
+	log.Trace("migrating releases")
+	messenger("repo.migrate.migrating_releases")
+	if err := migrateMetadataBatches(ctx, uploader, "release", downloader.GetReleases, uploader.UpsertReleases); err != nil {
+		return err
+	}
+	return uploader.SyncTags(ctx)
 }
 
 func newDownloader(ctx context.Context, ownerName string, opts base.MigrateOptions) (base.Downloader, error) {
@@ -156,7 +198,11 @@ func newDownloader(ctx context.Context, ownerName string, opts base.MigrateOptio
 	return downloader, nil
 }
 
-func migrateRepository(ctx context.Context, doer *user_model.User, downloader base.Downloader, uploader base.Uploader, opts base.MigrateOptions, messenger base.Messenger) error {
+func migrateRepository(ctx context.Context, downloader base.Downloader, uploader base.Uploader, opts base.MigrateOptions, messenger base.Messenger) error {
+	return migrateRepositoryWithOptions(ctx, downloader, uploader, opts, messenger, true)
+}
+
+func migrateRepositoryWithOptions(ctx context.Context, downloader base.Downloader, uploader base.Uploader, opts base.MigrateOptions, messenger base.Messenger, includeReleases bool) error {
 	if messenger == nil {
 		messenger = base.NilMessenger
 	}
@@ -180,19 +226,16 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 	// SECURITY: If the downloader is not a RepositoryRestorer then we need to recheck the CloneURL
 	if _, ok := downloader.(*RepositoryRestorer); !ok {
 		// Now the clone URL can be rewritten by the downloader so we must recheck
-		if err := IsMigrateURLAllowed(repo.CloneURL, doer); err != nil {
+		if err := IsMigrateURLAllowed(repo.CloneURL); err != nil {
 			return err
 		}
 
-		// SECURITY: Ensure that we haven't been redirected from an external to a local filesystem
 		// Now we know all of these must parse
-		cloneAddrURL, _ := url.Parse(opts.CloneAddr)
-		cloneURL, _ := url.Parse(repo.CloneURL)
+		cloneURL, _ := giturl.ParseGitURL(repo.CloneURL)
 
-		if cloneURL.Scheme == "file" || cloneURL.Scheme == "" {
-			if cloneAddrURL.Scheme != "file" && cloneAddrURL.Scheme != "" {
-				return errors.New("repo info has changed from external to local filesystem")
-			}
+		// SECURITY: an SSH clone authenticates with a managed key, so it must be the address the doer chose it for
+		if cloneURL.Scheme == "ssh" && repo.CloneURL != opts.CloneAddr {
+			return errors.New("repo info has changed to an SSH address")
 		}
 
 		// We don't actually need to check the OriginalURL as it isn't used anywhere
@@ -200,12 +243,16 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 
 	log.Trace("migrating git data from %s", util.SanitizeCredentialURLs(repo.CloneURL))
 	messenger("repo.migrate.migrating_git")
-	if err = uploader.CreateRepo(ctx, repo, opts); err != nil {
+	repoOpts := opts
+	if !includeReleases {
+		repoOpts.Releases = false // sync tags with the code, releases are fetched in the background afterwards
+	}
+	if err = uploader.CreateRepo(ctx, repo, repoOpts); err != nil {
 		return err
 	}
 	defer uploader.Close()
 
-	if err := migrateRepositoryMetadata(ctx, downloader, uploader, opts, messenger); err != nil {
+	if err := migrateRepositoryMetadata(ctx, downloader, uploader, opts, messenger, includeReleases); err != nil {
 		return err
 	}
 	if err := migrateRepositoryIssueData(ctx, downloader, uploader, opts, messenger); err != nil {
@@ -214,7 +261,7 @@ func migrateRepository(ctx context.Context, doer *user_model.User, downloader ba
 	return uploader.Finish(ctx)
 }
 
-func migrateRepositoryMetadata(ctx context.Context, downloader base.Downloader, uploader base.Uploader, opts base.MigrateOptions, messenger base.Messenger) error {
+func migrateRepositoryMetadata(ctx context.Context, downloader base.Downloader, uploader base.Uploader, opts base.MigrateOptions, messenger base.Messenger, includeReleases bool) error {
 	log.Trace("migrating topics")
 	messenger("repo.migrate.migrating_topics")
 	topics, err := downloader.GetTopics(ctx)
@@ -244,7 +291,7 @@ func migrateRepositoryMetadata(ctx context.Context, downloader base.Downloader, 
 			return err
 		}
 	}
-	if opts.Releases {
+	if includeReleases && opts.Releases {
 		log.Trace("migrating releases")
 		messenger("repo.migrate.migrating_releases")
 		if err := migrateMetadataBatches(ctx, uploader, "release", downloader.GetReleases, uploader.CreateReleases); err != nil {
@@ -311,12 +358,6 @@ func migrateRepositoryIssueData(ctx context.Context, downloader base.Downloader,
 			return migrateItemChildren(ctx, "reviews", pulls, uploader.MaxBatchInsertSize("review"), downloader.GetReviews, uploader.CreateReviews)
 		}); err != nil {
 			return err
-		}
-		if len(pullIndexes) > 0 { // importing pull requests can create head branches for forks that were not migrated
-			log.Trace("syncing branches after migrating pull requests")
-			if err := uploader.SyncBranches(ctx); err != nil {
-				return err
-			}
 		}
 	}
 

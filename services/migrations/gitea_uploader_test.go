@@ -6,9 +6,14 @@ package migrations
 
 import (
 	"errors"
+	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,10 +24,14 @@ import (
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/git/gitcmd"
+	"gitea.dev/modules/git/gitrepo"
 	"gitea.dev/modules/graceful"
 	base "gitea.dev/modules/migration"
 	"gitea.dev/modules/optional"
+	"gitea.dev/modules/setting"
+	"gitea.dev/modules/storage"
 	"gitea.dev/modules/structs"
+	"gitea.dev/modules/test"
 	repo_service "gitea.dev/services/repository"
 
 	"github.com/stretchr/testify/assert"
@@ -46,7 +55,7 @@ func TestGiteaUploadRepo(t *testing.T) {
 		uploader = NewGiteaLocalUploader(graceful.GetManager().HammerContext(), user, user.Name, repoName)
 	)
 
-	err = migrateRepository(t.Context(), user, downloader, uploader, base.MigrateOptions{
+	err = migrateRepository(t.Context(), downloader, uploader, base.MigrateOptions{
 		CloneAddr:    "https://github.com/go-xorm/builder",
 		RepoName:     repoName,
 		AuthUsername: "",
@@ -148,11 +157,11 @@ func TestCreateReleases(t *testing.T) {
 	commit, err := gitRepo.GetTagCommit(t.Context(), "v1.1")
 	require.NoError(t, err)
 	assert.Equal(t, commit.Committer.When.Unix(), int64(unittest.AssertExistsAndLoadBean(t, &repo_model.Release{RepoID: 1, TagName: "v1.1"}).CreatedUnix))
-	assert.Zero(t, unittest.AssertExistsAndLoadBean(t, &repo_model.Repository{ID: 1}).LatestReleaseID)
+	assert.Zero(t, repo_model.GetLatestReleaseID(t.Context(), uploader.repo))
 	require.NoError(t, uploader.CreateReleases(t.Context(), &base.Release{TagName: "newer", Created: time.Now().Add(time.Hour)}))
 	require.NoError(t, uploader.SyncTags(t.Context()))
 	release := unittest.AssertExistsAndLoadBean(t, &repo_model.Release{RepoID: 1, Title: "assets"})
-	unittest.AssertExistsAndLoadBean(t, &repo_model.Repository{ID: 1, LatestReleaseID: release.ID})
+	assert.Equal(t, release.ID, repo_model.GetLatestReleaseID(t.Context(), uploader.repo))
 	unittest.AssertExistsAndLoadBean(t, &repo_model.Attachment{ReleaseID: release.ID, Name: "kept", Size: 4})
 	unittest.AssertNotExistsBean(t, &repo_model.Attachment{ReleaseID: release.ID, Name: "gone"})
 
@@ -161,6 +170,130 @@ func TestCreateReleases(t *testing.T) {
 	require.NoError(t, dumper.CreateReleases(t.Context(), sourceRelease))
 	require.Len(t, sourceRelease.Assets, 1)
 	assert.Equal(t, "kept", sourceRelease.Assets[0].Name)
+}
+
+func TestBuildReleaseAttachmentsParallel(t *testing.T) {
+	unittest.PrepareTestEnv(t)
+	defer test.MockVariableValue(&setting.Migrations.ReleaseAssetConcurrency, 3)()
+	ctx := t.Context()
+	uploader := NewGiteaLocalUploader(ctx, nil, "owner", "repo")
+	uploader.repo = &repo_model.Repository{ID: 1}
+
+	started := make(chan struct{})
+	var startedOnce sync.Once
+	var inFlight, maxInFlight atomic.Int32
+	const assetCount = 4
+	assets := make([]*base.ReleaseAsset, assetCount)
+	contents := make([]string, assetCount)
+	for i := range assetCount {
+		contents[i] = strings.Repeat("x", i+1)
+		assets[i] = &base.ReleaseAsset{
+			Name:          fmt.Sprintf("asset-%d", i),
+			Size:          new(0),
+			DownloadCount: new(0),
+			DownloadFunc: func() (io.ReadCloser, error) {
+				n := inFlight.Add(1)
+				for {
+					max := maxInFlight.Load()
+					if n <= max || maxInFlight.CompareAndSwap(max, n) {
+						break
+					}
+				}
+				if n == 3 {
+					startedOnce.Do(func() { close(started) })
+				}
+				select {
+				case <-started:
+				case <-time.After(2 * time.Second):
+					inFlight.Add(-1)
+					return nil, errors.New("release assets were not downloaded in parallel")
+				}
+				inFlight.Add(-1)
+				return io.NopCloser(strings.NewReader(contents[i])), nil
+			},
+		}
+	}
+
+	release := &base.Release{TagName: "v1", Created: time.Now(), Assets: assets}
+	rel := &repo_model.Release{}
+	require.NoError(t, uploader.buildReleaseAttachments(ctx, release, rel, nil))
+	require.Len(t, rel.Attachments, assetCount)
+	assert.Equal(t, int32(3), maxInFlight.Load())
+
+	for i, attach := range rel.Attachments {
+		assert.Equal(t, assets[i].Name, attach.Name)
+		obj, err := storage.Attachments.Open(attach.RelativePath())
+		require.NoError(t, err)
+		data, err := io.ReadAll(obj)
+		require.NoError(t, obj.Close())
+		require.NoError(t, err)
+		assert.Equal(t, contents[i], string(data))
+	}
+}
+
+func TestUpsertReleases(t *testing.T) {
+	unittest.PrepareTestEnv(t)
+	ctx := t.Context()
+
+	doer := unittest.AssertExistsAndLoadBean(t, &user_model.User{ID: 1})
+	uploader := NewGiteaLocalUploader(ctx, doer, doer.Name, "repo1")
+	uploader.repo = unittest.AssertExistsAndLoadBean(t, &repo_model.Repository{ID: 1})
+	gitRepo, err := git.OpenRepository(ctx, uploader.repo)
+	require.NoError(t, err)
+	defer gitRepo.Close()
+	uploader.gitRepo = gitRepo
+
+	download := func(content string) func() (io.ReadCloser, error) {
+		return func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(content)), nil }
+	}
+	tagName := "v-upsert-test"
+	_, err = db.GetEngine(ctx).Where("repo_id = ? AND tag_name = ?", 1, tagName).Delete(&repo_model.Release{})
+	require.NoError(t, err)
+	require.NoError(t, uploader.CreateReleases(ctx, &base.Release{
+		TagName: tagName, Name: "first", Body: "first notes",
+		Assets: []*base.ReleaseAsset{
+			{Name: "stable", Size: new(0), DownloadCount: new(0), DownloadFunc: download("stable")},
+			{Name: "removed", Size: new(0), DownloadCount: new(0), DownloadFunc: download("removed")},
+		},
+	}))
+
+	rel := unittest.AssertExistsAndLoadBean(t, &repo_model.Release{RepoID: 1, TagName: tagName})
+	stable := unittest.AssertExistsAndLoadBean(t, &repo_model.Attachment{ReleaseID: rel.ID, Name: "stable"})
+	removed := unittest.AssertExistsAndLoadBean(t, &repo_model.Attachment{ReleaseID: rel.ID, Name: "removed"})
+
+	stableDownloads := 0
+	require.NoError(t, uploader.UpsertReleases(ctx, &base.Release{
+		TagName: tagName, Name: "second", Body: "second notes",
+		Assets: []*base.ReleaseAsset{
+			{Name: "stable", Size: new(6), DownloadCount: new(7), DownloadFunc: func() (io.ReadCloser, error) {
+				stableDownloads++
+				return download("stable")()
+			}},
+			{Name: "added", Size: new(0), DownloadCount: new(0), DownloadFunc: download("added")},
+		},
+	}))
+	assert.Zero(t, stableDownloads, "an unchanged asset must not be downloaded again")
+
+	count, err := db.GetEngine(ctx).Where("repo_id = ? AND tag_name = ?", 1, tagName).Count(new(repo_model.Release))
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, count, "the existing release must be updated instead of duplicated")
+
+	rel = unittest.AssertExistsAndLoadBean(t, &repo_model.Release{RepoID: 1, TagName: tagName})
+	assert.Equal(t, "second", rel.Title)
+	assert.Equal(t, "second notes", rel.Note)
+	require.NoError(t, repo_model.GetReleaseAttachments(ctx, rel))
+	require.Len(t, rel.Attachments, 2)
+	attachments := make(map[string]*repo_model.Attachment, len(rel.Attachments))
+	for _, attach := range rel.Attachments {
+		attachments[attach.Name] = attach
+	}
+	assert.Equal(t, stable.ID, attachments["stable"].ID)
+	assert.EqualValues(t, 7, attachments["stable"].DownloadCount)
+	assert.EqualValues(t, 5, attachments["added"].Size)
+	unittest.AssertNotExistsBean(t, &repo_model.Attachment{ID: removed.ID})
+
+	require.NoError(t, uploader.UpsertReleases(ctx, &base.Release{TagName: "v-upsert-new", Name: "new"}))
+	unittest.AssertExistsAndLoadBean(t, &repo_model.Release{RepoID: 1, TagName: "v-upsert-new"})
 }
 
 func TestGiteaUploadRemapLocalUser(t *testing.T) {
@@ -355,16 +488,22 @@ func TestGiteaUploadForkPullRequestHeadInRepository(t *testing.T) {
 	head, err := uploader.updateGitForPullRequest(ctx, pr)
 	require.NoError(t, err)
 	assert.Equal(t, "fork-owner/feature", head)
-	assert.True(t, uploader.gitRepo.IsBranchExist(ctx, "fork-owner/feature"))
-	branchCommitID, err := uploader.gitRepo.GetBranchCommitID(ctx, "fork-owner/feature")
-	require.NoError(t, err)
-	assert.Equal(t, headCommitID, branchCommitID)
+	assert.False(t, uploader.gitRepo.IsBranchExist(ctx, "fork-owner/feature"))
 	refCommitID, err := uploader.gitRepo.GetRefCommitID(ctx, pr.GetGitHeadRefName())
 	require.NoError(t, err)
 	assert.Equal(t, headCommitID, refCommitID)
+	dumpedPR := &base.PullRequest{
+		Number: 98, State: "open", EnsuredSafe: true, Base: pr.Base,
+		Head: base.PullRequestBranch{OwnerName: "fork-owner", RepoName: "repo", Ref: repo.DefaultBranch, CloneURL: gitrepo.RepoLocalPath(repo)},
+	}
+	dumper := &RepositoryDumper{gitRepo: uploader.gitRepo}
+	require.NoError(t, dumper.handlePullRequest(ctx, dumpedPR))
+	assert.False(t, uploader.gitRepo.IsBranchExist(ctx, "fork-owner/"+repo.DefaultBranch))
+	assert.True(t, dumpedPR.HeadUntrusted)
+	assert.Equal(t, headCommitID, dumpedPR.Head.SHA)
 	remotes, _, err := gitcmd.NewCommand("remote").WithRepo(repo).RunStdString(ctx)
 	require.NoError(t, err)
-	assert.Empty(t, strings.TrimSpace(remotes), "no remote is added for a local head")
+	assert.Empty(t, strings.TrimSpace(remotes))
 }
 
 func TestGiteaUploadReviewCommentsWithoutHead(t *testing.T) {
@@ -405,4 +544,32 @@ func TestGiteaUploadReviewCommentsWithoutHead(t *testing.T) {
 	reviewsAfter, err := issues_model.CountReviews(ctx, opts)
 	require.NoError(t, err)
 	assert.Equal(t, reviewsBefore, reviewsAfter) // no empty review is left behind
+}
+
+func TestGiteaMigrateAgitHead(t *testing.T) {
+	require.NoError(t, unittest.PrepareTestDatabase())
+	ctx := t.Context()
+	repo := unittest.AssertExistsAndLoadBean(t, &repo_model.Repository{ID: 1})
+	uploader := NewGiteaLocalUploader(ctx, unittest.AssertExistsAndLoadBean(t, &user_model.User{ID: 1}), repo.OwnerName, repo.Name)
+	uploader.repo = repo
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/version":
+			_, _ = w.Write([]byte(`{"version":"1.27.0"}`))
+		case "/api/v1/repos/user2/repo1/pulls":
+			_, _ = w.Write([]byte(`[{"user":{},"head":{"label":"","ref":"feature","repo":{"name":"repo1","owner":{"login":"user2"}}},"base":{}}]`))
+		default:
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	defer server.Close()
+	downloader, err := NewGiteaDownloader(ctx, server.URL, repo.FullName(), "", "", "")
+	require.NoError(t, err)
+	listedAgit, _, err := downloader.GetPullRequests(ctx, 1, 1)
+	require.NoError(t, err)
+	require.Len(t, listedAgit, 1)
+	imported, err := uploader.newPullRequest(ctx, listedAgit[0])
+	require.NoError(t, err)
+	assert.Equal(t, issues_model.PullRequestFlowAGit, imported.Flow)
 }

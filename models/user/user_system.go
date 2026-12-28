@@ -94,7 +94,7 @@ func NewDeployKeyUserWithKeyID(id int64) *User {
 
 func NewCliUser() *User {
 	// for audit log only
-	return newSystemUser(CliUserID, "gitea:cli", "Gitea CLI")
+	return newSystemUser(CliUserID, "branchspire:cli", "BranchSpire CLI")
 }
 
 func NewAuthSourceUser() *User {
