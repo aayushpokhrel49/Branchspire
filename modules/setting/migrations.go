@@ -3,16 +3,11 @@
 
 package setting
 
-import "strings"
-
 // Migrations settings
 var Migrations = struct {
 	MaxAttempts             int
 	RetryBackoff            int
 	ReleaseAssetConcurrency int
-	EgressMode              string
-	AllowedHostList         string
-	BlockedHostList         string
 	SkipTLSVerify           bool
 	SSHHostKeyChecking      string
 	SSHCommand              string
@@ -20,7 +15,6 @@ var Migrations = struct {
 	MaxAttempts:             3,
 	RetryBackoff:            3,
 	ReleaseAssetConcurrency: 4,
-	EgressMode:              "lax",
 	SSHHostKeyChecking:      "accept-new",
 }
 
@@ -29,32 +23,6 @@ func loadMigrationsFrom(rootCfg ConfigProvider) {
 	Migrations.MaxAttempts = sec.Key("MAX_ATTEMPTS").MustInt(Migrations.MaxAttempts)
 	Migrations.RetryBackoff = sec.Key("RETRY_BACKOFF").MustInt(Migrations.RetryBackoff)
 	Migrations.ReleaseAssetConcurrency = max(1, sec.Key("RELEASE_ASSET_CONCURRENCY").MustInt(Migrations.ReleaseAssetConcurrency))
-
-	egressModeSet := sec.HasKey("EGRESS_MODE")
-	Migrations.EgressMode = normalizePolicyMode(sec.Key("EGRESS_MODE").String())
-
-	deprecatedSetting(rootCfg, "migrations", "ALLOWED_DOMAINS", "migrations", "ALLOWED_HOST_LIST")
-	deprecatedSetting(rootCfg, "migrations", "BLOCKED_DOMAINS", "migrations", "BLOCKED_HOST_LIST")
-	deprecatedSetting(rootCfg, "migrations", "ALLOW_LOCALNETWORKS", "migrations", "ALLOWED_HOST_LIST")
-	Migrations.AllowedHostList = ConfigSectionKeyString(sec, "ALLOWED_HOST_LIST")
-	if Migrations.AllowedHostList == "" {
-		var hosts []string
-		for host := range strings.SplitSeq(ConfigSectionKeyString(sec, "ALLOWED_DOMAINS"), ",") {
-			if host = strings.TrimSpace(host); host != "" {
-				hosts = append(hosts, host+":*")
-			}
-		}
-		if len(hosts) > 0 && !egressModeSet {
-			Migrations.EgressMode = "strict" // ALLOWED_DOMAINS allowed only its hosts, on any port
-		}
-		if ConfigSectionKeyBool(sec, "ALLOW_LOCALNETWORKS") {
-			hosts = append(hosts, "private:*", "loopback:*")
-		}
-		Migrations.AllowedHostList = strings.Join(hosts, ",")
-	}
-	Migrations.BlockedHostList = ConfigSectionKeyString(sec, "BLOCKED_HOST_LIST", ConfigSectionKeyString(sec, "BLOCKED_DOMAINS"))
-	checkHostList("[migrations] ALLOWED_HOST_LIST", Migrations.AllowedHostList, false)
-	checkHostList("[migrations] BLOCKED_HOST_LIST", Migrations.BlockedHostList, true)
 
 	Migrations.SkipTLSVerify = sec.Key("SKIP_TLS_VERIFY").MustBool(false)
 	Migrations.SSHHostKeyChecking = sec.Key("SSH_HOST_KEY_CHECKING").In("accept-new", []string{"accept-new", "yes", "no"})

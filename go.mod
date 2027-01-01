@@ -7,10 +7,11 @@ toolchain go1.27.5
 require (
 	connectrpc.com/connect/v2 v2.2.0
 	dario.cat/mergo v1.0.0
+	gitea.com/gitea/go-org/v2 v2.0.0
 	gitea.com/lunny/dingtalk_webhook v0.0.0-20171025031554-e3534c89ef96
 	gitea.com/lunny/levelqueue v0.5.1
-	gitea.dev/actionslib v1.7.2
-	gitea.dev/sdk v1.5.2
+	gitea.dev/actionslib v1.8.0
+	gitea.dev/sdk v1.6.0
 	github.com/42wim/httpsig v1.3.0
 	github.com/42wim/sshsig v0.0.0-20260317195500-b9f38cf0d432
 	github.com/Azure/go-ntlmssp v0.1.1
@@ -27,11 +28,11 @@ require (
 	github.com/buildkite/terminal-to-html/v3 v3.18.0
 	github.com/caddyserver/certmagic v0.25.6
 	github.com/charmbracelet/git-lfs-transfer v0.1.1-0.20260812203852-971c0284dc33
-	github.com/coder/websocket v1.8.16
+	github.com/coder/websocket v1.8.17
 	github.com/containerd/errdefs v1.0.0
 	github.com/creack/pty v1.1.24
 	github.com/distribution/reference v0.6.0
-	github.com/dlclark/regexp2/v2 v2.14.0
+	github.com/dlclark/regexp2/v2 v2.16.0
 	github.com/docker/cli v29.10.2+incompatible
 	github.com/docker/go-connections v0.8.2
 	github.com/dsnet/compress v0.0.2-0.20230904184137-39efe44ab707
@@ -41,6 +42,7 @@ require (
 	github.com/felixge/fgprof v0.9.5
 	github.com/fsnotify/fsnotify v1.10.1
 	github.com/getkin/kin-openapi v0.154.0
+	github.com/github/smimesign v0.2.0
 	github.com/go-chi/chi/v5 v5.5.0
 	github.com/go-chi/cors v1.2.2
 	github.com/go-co-op/gocron/v2 v2.23.2
@@ -74,8 +76,8 @@ require (
 	github.com/markbates/goth v1.82.0
 	github.com/mattn/go-isatty v0.0.24
 	github.com/mattn/go-sqlite3 v1.14.55
-	github.com/meilisearch/meilisearch-go v0.37.0
-	github.com/mholt/acmez/v3 v3.1.7
+	github.com/meilisearch/meilisearch-go v0.38.1
+	github.com/mholt/acmez/v3 v3.2.0
 	github.com/mholt/archives v0.1.5
 	github.com/microcosm-cc/bluemonday v1.0.27
 	github.com/microsoft/go-mssqldb v1.12.0
@@ -85,7 +87,6 @@ require (
 	github.com/moby/moby/client v0.6.4
 	github.com/moby/patternmatcher v0.6.1
 	github.com/msteinert/pam/v2 v2.1.0
-	github.com/niklasfasching/go-org v1.9.1
 	github.com/opencontainers/go-digest v1.0.0
 	github.com/opencontainers/image-spec v1.1.1
 	github.com/opencontainers/selinux v1.15.1
@@ -104,10 +105,10 @@ require (
 	github.com/timshannon/bolthold v0.0.0-20240314194003-30aac6950928
 	github.com/ulikunitz/xz v0.5.18
 	github.com/urfave/cli-docs/v3 v3.2.0
-	github.com/urfave/cli/v3 v3.15.2
+	github.com/urfave/cli/v3 v3.16.2
 	github.com/wneessen/go-mail v0.8.2
 	github.com/yuin/goldmark v1.8.8
-	gitlab.com/gitlab-org/api/client-go/v3 v3.68.0
+	gitlab.com/gitlab-org/api/client-go/v3 v3.71.0
 	go.etcd.io/bbolt v1.4.3
 	go.yaml.in/yaml/v4 v4.0.0
 	golang.org/x/crypto v0.62.0
@@ -126,7 +127,7 @@ require (
 	mvdan.cc/xurls/v2 v2.7.0
 	tags.cncf.io/container-device-interface v1.1.2
 	xorm.io/builder v0.3.13
-	xorm.io/xorm v1.4.3
+	xorm.io/xorm v1.7.1
 )
 
 require (
@@ -135,7 +136,7 @@ require (
 	github.com/Microsoft/go-winio v0.6.2 // indirect
 	github.com/RoaringBitmap/roaring/v2 v2.18.2 // indirect
 	github.com/STARRY-S/zip v0.2.3 // indirect
-	github.com/andybalholm/brotli v1.2.7 // indirect
+	github.com/andybalholm/brotli v1.3.0 // indirect
 	github.com/andybalholm/cascadia v1.3.5 // indirect
 	github.com/aymerick/douceur v0.2.0 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect

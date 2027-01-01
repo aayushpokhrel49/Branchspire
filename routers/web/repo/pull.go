@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	actions_model "gitea.dev/models/actions"
 	git_model "gitea.dev/models/git"
 	issues_model "gitea.dev/models/issues"
 	access_model "gitea.dev/models/perm/access"
@@ -35,7 +36,6 @@ import (
 	"gitea.dev/modules/util"
 	"gitea.dev/modules/web"
 	"gitea.dev/routers/utils"
-	shared_user "gitea.dev/routers/web/shared/user"
 	actions_service "gitea.dev/services/actions"
 	asymkey_service "gitea.dev/services/asymkey"
 	"gitea.dev/services/automerge"
@@ -44,12 +44,12 @@ import (
 	"gitea.dev/services/forms"
 	git_service "gitea.dev/services/git"
 	"gitea.dev/services/gitdiff"
+	issue_service "gitea.dev/services/issue"
 	"gitea.dev/services/mergequeue"
 	"gitea.dev/services/notifications"
 	notify_service "gitea.dev/services/notify"
 	pull_service "gitea.dev/services/pull"
 	repo_service "gitea.dev/services/repository"
-	user_service "gitea.dev/services/user"
 )
 
 const (
@@ -283,6 +283,22 @@ type pullMergeBoxData struct {
 	MergeSection          *pullMergeBoxSection
 	BlockedSection        *pullMergeBoxSection
 	WorkInProgressSection *pullMergeBoxSection
+}
+
+// FaviconStatus is the status badge of the page's favicon, like GitHub shows it
+func (d *pullMergeBoxData) FaviconStatus() string {
+	switch {
+	case d.IsQueued:
+		return "merge-queue"
+	case d.StatusCheckData == nil:
+		return ""
+	case d.StatusCheckData.count(statusCheckFailing, statusCheckCancelled) > 0:
+		return actions_model.StatusFailure.String()
+	case !d.StatusCheckData.AllPassed():
+		return actions_model.StatusWaiting.String()
+	default:
+		return actions_model.StatusSuccess.String()
+	}
 }
 
 // MergeFailureMessage is hook output, shown only to those who could merge
@@ -600,8 +616,7 @@ func ViewPullCommits(ctx *context.Context) {
 	ctx.Data["Commits"] = commits
 	ctx.Data["CommitCount"] = len(commits)
 
-	ctx.Data["HasIssuesOrPullsWritePermission"] = ctx.Repo.Permission.CanWriteIssuesOrPulls(issue.IsPull)
-	ctx.Data["IsIssuePoster"] = ctx.IsSigned && issue.IsPoster(ctx.Doer.ID)
+	ctx.Data["CanEditIssue"] = issue_service.CanEditIssue(ctx.Doer, ctx.Repo.Permission, issue)
 
 	// For PR commits page
 	if ctx.Repo.Permission.CanRead(unit.TypeCode) {
@@ -647,7 +662,6 @@ func viewPullFiles(ctx *context.Context, beforeCommitID, afterCommitID string) {
 	var err error
 
 	ctx.Data["PageIsPullList"] = true
-	ctx.Data["PageIsPullFiles"] = true
 
 	issue, ok := getPullInfo(ctx)
 	if !ok {
@@ -680,7 +694,6 @@ func viewPullFiles(ctx *context.Context, beforeCommitID, afterCommitID string) {
 
 	// it's questionable why single commit review can be submitted, but the range commits review cannot be submitted
 	ctx.Data["CanSubmitReview"] = isShowAllCommits || isSingleCommit
-	ctx.Data["IsShowingAllCommits"] = isShowAllCommits
 	ctx.Data["SupportRefreshButton"] = isShowAllCommits && ctx.IsSigned && !issue.IsClosed
 
 	// "commits list" is half-open, half-closed: (base, head]
@@ -731,9 +744,7 @@ func viewPullFiles(ctx *context.Context, beforeCommitID, afterCommitID string) {
 	}
 
 	ctx.Data["CompareInfo"] = prCompareInfo
-	ctx.Data["AfterCommitID"] = afterCommitID
-	ctx.Data["BeforeCommitID"] = beforeCommitID
-	ctx.Data["ReviewCommitID"] = afterCommitID // the review happens on the "after commit" (the latest commit in the range)
+	filesView := preparePullFilesView(ctx, beforeCommitID, afterCommitID, isShowAllCommits)
 
 	if isSingleCommit {
 		setSingleCommitNavContext(ctx, prCompareInfo.Commits, afterCommit)
@@ -796,20 +807,12 @@ func viewPullFiles(ctx *context.Context, beforeCommitID, afterCommitID string) {
 		"numberOfViewedFiles": numViewedFiles,
 	}
 
-	if err = diff.LoadComments(ctx, issue, ctx.Doer, GetShowOutdatedComments(ctx)); err != nil {
+	comments, err := diff.LoadComments(ctx, gitRepo, beforeCommitID, afterCommitID, isShowAllCommits, issue, ctx.Doer, GetShowOutdatedComments(ctx))
+	if err != nil {
 		ctx.ServerErrorAuto(err)
 		return
 	}
-
-	allComments := issues_model.CommentList{}
-	for _, file := range diff.Files {
-		for _, section := range file.Sections {
-			for _, line := range section.Lines {
-				allComments = append(allComments, line.Comments...)
-			}
-		}
-	}
-	if err := allComments.LoadAttachments(ctx); err != nil {
+	if err := renderCodeComments(ctx, issue, comments, filesView.IsCommitView); err != nil {
 		ctx.ServerErrorAuto(err)
 		return
 	}
@@ -850,6 +853,7 @@ func viewPullFiles(ctx *context.Context, beforeCommitID, afterCommitID string) {
 		PullIssueIndex: pull.Index,
 		DiffStyle:      GetDiffViewStyle(ctx),
 		AfterCommitID:  afterCommitID,
+		PullFilesQuery: filesView.Query,
 	}
 	ctx.Data["DiffNotAvailable"] = diffShortStat.NumFiles == 0
 	ctx.Data["ShowDiffSummaryInToolbar"] = diffShortStat.NumFiles != 0
@@ -860,13 +864,6 @@ func viewPullFiles(ctx *context.Context, beforeCommitID, afterCommitID string) {
 	}
 
 	setCompareContext(ctx, beforeCommit, afterCommit, ctx.Repo.Owner.Name, ctx.Repo.Repository.Name)
-
-	assigneeUsers, err := repo_model.GetRepoAssignees(ctx, ctx.Repo.Repository)
-	if err != nil {
-		ctx.ServerErrorAuto(err)
-		return
-	}
-	ctx.Data["Assignees"] = shared_user.MakeSelfOnTop(ctx.Doer, assigneeUsers)
 
 	var numPendingCodeComments int64
 	var currentPendingReview *issues_model.Review
@@ -891,8 +888,7 @@ func viewPullFiles(ctx *context.Context, beforeCommitID, afterCommitID string) {
 	ctx.Data["CurrentReview"] = currentPendingReview
 	ctx.Data["PendingCodeCommentNumber"] = numPendingCodeComments
 
-	ctx.Data["IsIssuePoster"] = ctx.Doer != nil && issue.IsPoster(ctx.Doer.ID)
-	ctx.Data["HasIssuesOrPullsWritePermission"] = ctx.Repo.Permission.CanWriteIssuesOrPulls(issue.IsPull)
+	ctx.Data["CanEditIssue"] = issue_service.CanEditIssue(ctx.Doer, ctx.Repo.Permission, issue)
 
 	// For files changed page
 	if ctx.Repo.Permission.CanRead(unit.TypeCode) {
@@ -905,9 +901,7 @@ func viewPullFiles(ctx *context.Context, beforeCommitID, afterCommitID string) {
 	ctx.Data["AllowedIssueReactions"] = setting.UI.Reactions
 	upload.AddUploadContext(ctx, "comment")
 
-	ctx.Data["CanBlockUser"] = func(blocker, blockee *user_model.User) bool {
-		return user_service.CanBlockUser(ctx, ctx.Doer, blocker, blockee)
-	}
+	prepareConvContentPermissions(ctx, issue)
 	if isShowAllCommits && pull.Flow == issues_model.PullRequestFlowGithub && pull.HeadRepo != nil && !pull.HasMerged && ctx.Doer != nil {
 		headPerm, err := ctx.DoerRepoPermission(pull.HeadRepo)
 		if err != nil {
@@ -1098,7 +1092,7 @@ func MergePullRequest(ctx *context.Context) {
 		message += "\n\n" + form.MergeMessageField
 	}
 
-	deleteBranchAfterMerge, err := pull_service.ShouldDeleteBranchAfterMerge(ctx, form.DeleteBranchAfterMerge, ctx.Repo.Repository, pr)
+	deleteBranchAfterMerge, err := pull_service.ShouldDeleteBranchAfterMerge(ctx, ctx.Doer, form.DeleteBranchAfterMerge, ctx.Repo.Repository, pr)
 	if err != nil {
 		ctx.ServerErrorAuto(err)
 		return
@@ -1195,15 +1189,8 @@ func MergePullRequest(ctx *context.Context) {
 	}
 	log.Trace("Pull request merged: %d", pr.ID)
 
-	// FIXME: calling it here is wrong.
-	// 1. the ctx might have been canceled ("Merge" might take a very long time and the user closes their browser)
-	// 2. it is inconsistent with API/AutoMerge which all miss the call
-	if err := stopTimerIfAvailable(ctx, ctx.Doer, issue); err != nil {
-		ctx.ServerErrorAuto(err)
-		return
-	}
-
 	if deleteBranchAfterMerge {
+		// FIXME: the ctx might have been canceled ("Merge" might take a very long time and the user closes their browser)
 		deleteBranchAfterMergeAndFlashMessage(ctx, pr.ID)
 	}
 	ctx.JSONRedirect(issue.Link())
@@ -1428,7 +1415,7 @@ func UpdatePullRequestTarget(ctx *context.Context) {
 		return
 	}
 
-	if !ctx.IsSigned || !ctx.Repo.Permission.CanRead(unit.TypeCode) || (!issue.IsPoster(ctx.Doer.ID) && !ctx.Repo.Permission.CanWriteIssuesOrPulls(issue.IsPull)) {
+	if !ctx.Repo.Permission.CanRead(unit.TypeCode) || !issue_service.CanEditIssue(ctx.Doer, ctx.Repo.Permission, issue) {
 		ctx.HTTPError(http.StatusForbidden)
 		return
 	}
@@ -1504,7 +1491,7 @@ func SetAllowEdits(ctx *context.Context) {
 		return
 	}
 
-	if err := pull_service.SetAllowEdits(ctx, ctx.Doer, pr, form.AllowMaintainerEdit); err != nil {
+	if err := pull_service.SetAllowEdits(ctx, ctx.Doer, ctx.Repo.Permission, pr, form.AllowMaintainerEdit); err != nil {
 		if errors.Is(err, pull_service.ErrUserHasNoPermissionForAction) {
 			ctx.HTTPError(http.StatusForbidden)
 			return
