@@ -223,7 +223,7 @@ func addTestPullRequestTaskAfterWebOperation(pr *issues_model.PullRequest, doer 
 	// immediately instead of waiting for the "push queue"'s task. The code is from https://github.com/go-gitea/gitea/pull/7082.
 	// But it's really questionable whether it's worth to do it ahead without waiting for the "push queue" task to run.
 	// TODO: DUPLICATE-PR-TASK: maybe can try to remove this in 1.26 to see if there is any issue.
-	go AddTestPullRequestTask(TestPullRequestOptions{
+	StartTestPullRequestTask(TestPullRequestOptions{
 		RepoID:      pr.BaseRepoID,
 		Doer:        doer,
 		Branch:      pr.BaseBranch,
@@ -335,6 +335,11 @@ func Merge(outerCtx context.Context, prID int64, doer *user_model.User, mergeSty
 		}
 
 		if !hasCommitBeenMerged {
+			// reviews and checks apply to the pull request's head ref, the head branch can be ahead of it
+			expectedHeadCommitID, err := ResolveHeadCommitID(ctx, pr, expectedHeadCommitID)
+			if err != nil {
+				return err
+			}
 			_, err = doMergeAndPush(ctx, pr, doer, mergeStyle, message, mergeAndPushOptions{
 				expectedHeadCommitID: expectedHeadCommitID,
 				onMergeCommitCreated: func(commitID string) error {
@@ -408,6 +413,16 @@ func handleCloseCrossReferences(ctx context.Context, pr *issues_model.PullReques
 		if err = ref.Issue.LoadRepo(ctx); err != nil {
 			return err
 		}
+		if ref.Issue.IsLocked { // the lock can be newer than the reference
+			if err = ref.LoadPoster(ctx); err != nil {
+				return err
+			}
+			if canWrite, err := canAnyWriteIssue(ctx, ref.Issue, doer, ref.Poster); err != nil {
+				return err
+			} else if !canWrite {
+				continue
+			}
+		}
 		if ref.RefAction == references.XRefActionCloses && !ref.Issue.IsClosed {
 			if err = issue_service.CloseIssue(ctx, ref.Issue, doer, pr.MergedCommitID); err != nil {
 				// Allow ErrDependenciesLeft
@@ -422,6 +437,16 @@ func handleCloseCrossReferences(ctx context.Context, pr *issues_model.PullReques
 		}
 	}
 	return nil
+}
+
+func canAnyWriteIssue(ctx context.Context, issue *issues_model.Issue, users ...*user_model.User) (bool, error) {
+	for _, user := range users {
+		perm, err := access_model.GetDoerRepoPermission(ctx, issue.Repo, user)
+		if err != nil || perm.CanWriteIssuesOrPulls(issue.IsPull) {
+			return err == nil, err
+		}
+	}
+	return false, nil
 }
 
 type mergeAndPushOptions struct {
@@ -830,7 +855,7 @@ func MarkAsMerged(ctx context.Context, pr *issues_model.PullRequest, mergedCommi
 		return false, fmt.Errorf("unable to merge PullRequest[%d], some required fields are empty", pr.Index)
 	}
 
-	wasAutoMerged := false
+	wasAutoMerged, stopwatchFinished := false, false
 	ok, err := db.WithTx2(ctx, func(ctx context.Context) (bool, error) {
 		pr.Issue = nil
 		if err := pr.LoadIssue(ctx); err != nil {
@@ -861,6 +886,9 @@ func MarkAsMerged(ctx context.Context, pr *issues_model.PullRequest, mergedCommi
 		if _, err := issues_model.SetIssueAsClosed(ctx, pr.Issue, pr.Merger, true); err != nil {
 			return false, fmt.Errorf("ChangeIssueStatus: %w", err)
 		}
+		if stopwatchFinished, err = issues_model.FinishIssueStopwatch(ctx, pr.Merger, pr.Issue); err != nil {
+			return false, err
+		}
 
 		// We need to save all of the data used to compute this merge as it may have already been changed by checkPullRequestBranchMergeable. FIXME: need to set some state to prevent checkPullRequestBranchMergeable from running whilst we are merging.
 		if cnt, err := db.GetEngine(ctx).Where("id = ?", pr.ID).
@@ -879,6 +907,9 @@ func MarkAsMerged(ctx context.Context, pr *issues_model.PullRequest, mergedCommi
 	} else if !ok {
 		return false, err
 	}
+	if stopwatchFinished {
+		notify_service.StopwatchChanged(ctx, merger)
+	}
 	if err := git.UpdateRef(ctx, pr.Issue.Repo, git.MergedRefNameFromPullIndex(pr.Index).String(), pr.MergedCommitID); err != nil {
 		log.Error("UpdateRef for merged head: %v", err)
 	}
@@ -894,11 +925,19 @@ func MarkAsMerged(ctx context.Context, pr *issues_model.PullRequest, mergedCommi
 	return true, nil
 }
 
-func ShouldDeleteBranchAfterMerge(ctx context.Context, userOption *bool, repo *repo_model.Repository, pr *issues_model.PullRequest) (bool, error) {
+func ShouldDeleteBranchAfterMerge(ctx context.Context, doer *user_model.User, userOption *bool, repo *repo_model.Repository, pr *issues_model.PullRequest) (bool, error) {
 	if pr.Flow != issues_model.PullRequestFlowGithub {
 		// only support GitHub workflow (branch-based)
 		// for agit workflow, there is no branch, so nothing to delete
 		// TODO: maybe in the future, it should delete the "agit reference (refs/for/xxxx)"?
+		return false, nil
+	}
+
+	// auto merge and the merge queue delete the branch later without the limits of the doer's token
+	if err := pr.LoadHeadRepo(ctx); err != nil {
+		return false, err
+	}
+	if pr.HeadRepo != nil && !repo_model.DoerTokenAllowsRepo(ctx, doer, pr.HeadRepo) {
 		return false, nil
 	}
 

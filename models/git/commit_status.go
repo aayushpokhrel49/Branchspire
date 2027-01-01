@@ -29,6 +29,7 @@ import (
 	"gitea.dev/modules/timeutil"
 	"gitea.dev/modules/translation"
 	"gitea.dev/modules/util"
+	"gitea.dev/modules/validation"
 
 	"xorm.io/builder"
 )
@@ -260,6 +261,21 @@ func (status *CommitStatus) ParseGiteaActionsTargetURL(ctx context.Context) (run
 		return 0, 0, false
 	}
 	return runID, jobID, true
+}
+
+// IsWorkflowDispatchStatus reports a status of a workflow_dispatch run, which doesn't count for pull requests
+func IsWorkflowDispatchStatus(status *CommitStatus) bool {
+	return status.CreatorID == user_model.ActionsUserID && strings.HasSuffix(status.Context, " (workflow_dispatch)")
+}
+
+func sanitizeTargetURL(targetURL *string) {
+	if !validation.IsValidLinkURL(*targetURL) {
+		*targetURL = "" // stored values may predate the validation
+	}
+}
+
+func (status *CommitStatus) AfterLoad() {
+	sanitizeTargetURL(&status.TargetURL)
 }
 
 // CalcCommitStatus returns commit status state via some status, the commit statues should order by id desc

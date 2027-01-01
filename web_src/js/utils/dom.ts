@@ -1,10 +1,9 @@
 import {debounce} from './func.ts';
 import type {Promisable} from '../types.ts';
-import type $ from 'jquery';
 import {Idiomorph} from 'idiomorph';
 
 type ArrayLikeIterable<T> = ArrayLike<T> & Iterable<T>; // for NodeListOf and Array
-type ElementArg = Element | string | ArrayLikeIterable<Element> | ReturnType<typeof $>;
+type ElementArg = Element | string | ArrayLikeIterable<Element>;
 type ElementsCallback<T extends Element> = (el: T) => Promisable<any>;
 type ElementsCallbackWithArgs = (el: Element, ...args: any[]) => Promisable<any>;
 
@@ -16,10 +15,9 @@ function elementsCall(el: ElementArg, func: ElementsCallbackWithArgs, ...args: a
     func(el, ...args);
     return [el];
   } else if (el.length !== undefined) {
-    // this works for: NodeList, HTMLCollection, Array, jQuery
-    const elems = el as ArrayLikeIterable<Element>;
-    for (const elem of elems) func(elem, ...args);
-    return elems;
+    // this works for: NodeList, HTMLCollection, Array
+    for (const elem of el) func(elem, ...args);
+    return el;
   }
   throw new Error('invalid argument to be shown/hidden');
 }
@@ -318,6 +316,7 @@ export function generateElemId(prefix: string = ''): string {
 export type ActivePageTimerOptions = {
   once?: boolean;
   interval: () => number; // if it returns 0, the timer is stopped
+  hiddenInterval?: number; // minimum interval while the page is hidden, without it the timer pauses
   callback: () => Promise<void>;
 };
 
@@ -331,13 +330,9 @@ export class ActivePageTimer {
   constructor(opts: ActivePageTimerOptions) {
     this.opts = opts;
     this.onVisibilityChange = () => {
-      if (!this.startTime) return;
+      this.clearSysTimer();
       const interval = this.opts.interval();
-      if (document.hidden) {
-        this.clearSysTimer();
-      } else if (interval) {
-        this.startSysTimer(interval);
-      }
+      if (interval) this.startSysTimer(interval);
     };
   }
 
@@ -358,10 +353,14 @@ export class ActivePageTimer {
       this.startTime = Date.now();
       document.addEventListener('visibilitychange', this.onVisibilityChange);
     }
-    if (!document.hidden) this.startSysTimer(interval);
+    this.startSysTimer(interval);
   }
 
   private startSysTimer(interval: number) {
+    if (document.hidden) {
+      if (!this.opts.hiddenInterval) return;
+      interval = Math.max(interval, this.opts.hiddenInterval);
+    }
     const remaining = interval - (Date.now() - this.startTime!);
     if (remaining <= 0) {
       this.handler();

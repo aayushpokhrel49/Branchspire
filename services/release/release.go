@@ -138,6 +138,13 @@ func createTag(ctx context.Context, gitRepo *git.Repository, doer *user_model.Us
 			if err != nil {
 				return err
 			}
+			if !rel.IsTag { // unlike tags, releases can be created without code write access
+				if contained, err := git.IsCommitInBranchOrTag(ctx, rel.Repo, commit.ID.String()); err != nil {
+					return err
+				} else if !contained {
+					return util.NewNotExistErrorf("target %q is not in any branch or tag", target)
+				}
+			}
 
 			if len(msg) > 0 {
 				if err = gitRepo.CreateAnnotatedTag(ctx, rel.TagName, msg, commit.ID.String()); err != nil {
@@ -345,6 +352,13 @@ func UpdateRelease(ctx context.Context, doer *user_model.User, gitRepo *git.Repo
 	rel.IsImmutable = oldRelease.IsImmutable
 	if err := assertReleaseMutable(oldRelease, rel, len(addAttachmentUUIDs)+len(delAttachmentUUIDs)+len(editAttachments) > 0); err != nil {
 		return err
+	}
+	if rel.TagName != oldRelease.TagName {
+		if has, err := repo_model.IsReleaseExist(ctx, rel.RepoID, rel.TagName); err != nil {
+			return err
+		} else if has {
+			return repo_model.ErrReleaseAlreadyExist{TagName: rel.TagName}
+		}
 	}
 
 	if err := createTag(ctx, gitRepo, doer, rel, ""); err != nil {

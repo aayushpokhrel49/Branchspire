@@ -153,7 +153,7 @@ func (g *GiteaLocalUploader) CreateRepo(ctx context.Context, repo *base.Reposito
 		return err
 	}
 	g.repo.ObjectFormatName = objectFormat.Name()
-	return repo_model.UpdateRepositoryColsNoAutoTime(ctx, g.repo, "object_format_name")
+	return repo_model.UpdateRepositoryColsNoAutoTime(ctx, g.repo, "description", "website", "object_format_name")
 }
 
 // Close closes this uploader
@@ -545,6 +545,9 @@ func (g *GiteaLocalUploader) CreateComments(ctx context.Context, comments ...*ba
 					cm.MilestoneID = g.milestones[title]
 				}
 			}
+			if oldTitle, ok := comment.Meta["OldMilestoneTitle"].(string); ok {
+				cm.OldMilestoneID = g.milestones[oldTitle]
+			}
 			if cm.MilestoneID == 0 && cm.OldMilestoneID == 0 {
 				continue
 			}
@@ -812,10 +815,12 @@ func (g *GiteaLocalUploader) newPullRequest(ctx context.Context, pr *base.PullRe
 	if pullRequest.Issue.IsClosed && pr.Closed != nil {
 		pullRequest.Issue.ClosedUnix = timeutil.TimeStamp(pr.Closed.Unix())
 	}
-	if pullRequest.HasMerged && pr.MergedTime != nil {
-		pullRequest.MergedUnix = timeutil.TimeStamp(pr.MergedTime.Unix())
+	if pullRequest.HasMerged {
 		pullRequest.MergedCommitID = pr.MergeCommitSHA
 		pullRequest.MergerID = g.doer.ID
+		if pr.MergedTime != nil {
+			pullRequest.MergedUnix = timeutil.TimeStamp(pr.MergedTime.Unix())
+		}
 	}
 
 	// TODO: assignees
@@ -921,7 +926,7 @@ func (g *GiteaLocalUploader) CreateReviews(ctx context.Context, reviews ...*base
 			// SECURITY: The TreePath must be cleaned! use relative path
 			comment.TreePath = util.PathJoinRel(comment.TreePath)
 
-			patch, _ := gitdiff.GetCodeCommentPatch(ctx, g.gitRepo, pr.MergeBase, headCommitID, comment.TreePath, int64(line+comment.Position-1))
+			patch, _ := gitdiff.GetCodeCommentPatch(ctx, g.gitRepo, pr.MergeBase, headCommitID, comment.TreePath, issues_model.CodeLines{End: int64(line + comment.Position - 1)})
 
 			if comment.CreatedAt.IsZero() {
 				comment.CreatedAt = review.CreatedAt

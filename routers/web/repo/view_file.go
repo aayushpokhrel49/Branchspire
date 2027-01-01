@@ -104,9 +104,8 @@ func handleFileViewRenderSource(ctx *context.Context, attrs *attribute.Attribute
 		return false
 	}
 
-	if !fInfo.st.IsText() {
+	if fInfo.st.IsSvgImage() && setting.UI.SVG.Enabled {
 		if ctx.FormString("display") == "" {
-			// not text but representable as text, e.g. SVG
 			// since there is no "display" is specified, let other renders to handle
 			return false
 		}
@@ -243,8 +242,12 @@ func prepareFileView(ctx *context.Context, entry *git.TreeEntry) {
 		}
 	} else if issue_service.IsCodeOwnerFile(ctx.Repo.TreePath) {
 		if data, err := blob.GetBlobContent(ctx, setting.UI.MaxDisplayFileSize); err == nil {
-			_, warnings := issue_model.GetCodeOwnersFromContent(ctx, data)
-			if len(warnings) > 0 {
+			_, warnings, err := issue_model.GetCodeOwnersFromContent(ctx, data)
+			if msg, _ := util.ErrorUnwrapForHTML(err, ctx.Locale); msg != "" {
+				ctx.Data["FileError"] = msg
+			} else if err != nil {
+				log.Error("GetCodeOwnersFromContent: %v", err)
+			} else if len(warnings) > 0 {
 				ctx.Data["FileWarning"] = strings.Join(warnings, "\n")
 			}
 		}

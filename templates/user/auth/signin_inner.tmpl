@@ -31,12 +31,9 @@
 			</div>
 		</div>
 		{{end}}
-		{{if not .LinkAccountMode}}
+		{{if .ShowRememberMe}}
 		<div class="field auth-remember">
-			<div class="ui checkbox">
-				<label>{{ctx.Locale.Tr "auth.remember_me"}}</label>
-				<input name="remember" type="checkbox" tabindex="6">
-			</div>
+			{{template "user/auth/remember_me" .}}
 		</div>
 		{{end}}
 
@@ -54,24 +51,9 @@
 	</form>
 	{{end}}{{/*end if .EnablePasswordSignInForm*/}}
 
-	{{$showExternalAuthMethods := or .OAuth2Providers .EnableSSPI}}
-	{{if or $showExternalAuthMethods .EnablePasskeyAuth}}
+	{{if or .OAuth2Providers .EnableSSPI .EnablePasskeyAuth}}
 	<div class="auth-alt">
-		{{if and $showExternalAuthMethods .EnablePasswordSignInForm}}
-			<div class="auth-divider">{{ctx.Locale.Tr "sign_in_or"}}</div>
-		{{end}}
-		{{if $showExternalAuthMethods}}
-			{{template "user/auth/external_auth_methods" .}}
-		{{end}}
-		{{if .EnablePasskeyAuth}}
-			<div class="auth-passkey-row">
-				{{template "user/auth/webauthn_error" .}}
-				<a class="signin-passkey ui button basic auth-secondary-button">
-					{{svg "octicon-key" 16}}
-					<span>{{ctx.Locale.Tr "auth.signin_passkey"}}</span>
-				</a>
-			</div>
-		{{end}}
+		{{template "user/auth/external_auth_methods" .}}
 	</div>
 	{{end}}
 
