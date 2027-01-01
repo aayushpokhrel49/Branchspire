@@ -164,6 +164,9 @@ manage.
 - Custom labels: `[actions] EMBEDDED_RUNNER_LABELS = linux,self-hosted,X64`.
   Labels are refreshed on restart. Keep them truthful for the host OS: steps
   execute directly on the server, not in a matching container.
+- Host tools: `git` and `node` (Node.js 20+) must be in `PATH` for
+  JavaScript actions such as `actions/checkout@v4`. The Docker image includes
+  Node.js.
 - The runner only activates when `CountRunners() == 0`. If you register an
   external runner (Docker, Kubernetes, remote), the embedded runner stays
   inactive — no conflict.

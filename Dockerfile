@@ -61,6 +61,7 @@ RUN apk --no-cache upgrade && apk --no-cache add \
     gettext \
     git \
     linux-pam \
+    nodejs \
     openssh \
     s6 \
     sqlite \

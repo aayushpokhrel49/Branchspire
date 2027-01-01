@@ -11,7 +11,7 @@
 .navbar-list {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: var(--gap-inline);
 }
 
 #navbar > .item,
@@ -47,7 +47,7 @@
 }
 
 #navbar > .navbar-list > .item.ui.dropdown {
-  padding-right: 5px;
+  padding-right: 8px; /* the triangle has whitespace around it */
 }
 
 #navbar > .navbar-left {
