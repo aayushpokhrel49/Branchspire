@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"time"
@@ -114,6 +115,9 @@ func StartEmbeddedRunner() {
 		if declareErr != nil {
 			log.Error("%s failed to declare after retries: %v", embeddedRunnerName, declareErr)
 			return
+		}
+		if _, err := exec.LookPath("node"); err != nil {
+			log.Warn("%s: Node.js was not found in PATH; JavaScript actions like actions/checkout@v4 will fail", embeddedRunnerName)
 		}
 		log.Info("%s started, jobs run in host exec mode with capacity %d", embeddedRunnerName, cfg.Runner.Capacity)
 
