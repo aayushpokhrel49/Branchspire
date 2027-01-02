@@ -17,8 +17,6 @@ concurrency:
 
 jobs:
   image:
-    # GHCR publishing needs GitHub-hosted Docker; BranchSpire hosts have no daemon
-    if: ${{ github.server_url == 'https://github.com' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

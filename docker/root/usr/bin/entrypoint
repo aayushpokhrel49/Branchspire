@@ -30,6 +30,51 @@ if [ -n "${USER_UID}" ] && [ "${USER_UID}" != "`id -u ${USER}`" ]; then
     sed -i -e "s/^${USER}:\([^:]*\):[0-9]*:\([0-9]*\)/${USER}:\1:${USER_UID}:\2/" /etc/passwd
 fi
 
+add_user_to_group() {
+  group="$1"
+  user="$2"
+  awk -F: -v group="${group}" -v user="${user}" '
+    BEGIN { OFS = ":" }
+    $1 == group {
+      if ($4 == "") {
+        $4 = user
+      } else {
+        n = split($4, members, ",")
+        found = 0
+        for (i = 1; i <= n; i++) {
+          if (members[i] == user) found = 1
+        }
+        if (!found) $4 = $4 "," user
+      }
+    }
+    { print }
+  ' /etc/group > /etc/group.tmp && cat /etc/group.tmp > /etc/group
+  rm -f /etc/group.tmp
+}
+
+# Docker workflow steps need the service account in the socket's group.
+DOCKER_SOCKET_GID="${DOCKER_GID:-}"
+if [ -z "${DOCKER_SOCKET_GID}" ]; then
+  for socket in /var/run/docker.sock /run/docker.sock; do
+    if [ -S "${socket}" ]; then
+      DOCKER_SOCKET_GID="$(stat -c '%g' "${socket}")"
+      break
+    fi
+  done
+fi
+
+if [ -n "${DOCKER_SOCKET_GID}" ]; then
+  DOCKER_GROUP="$(awk -F: -v gid="${DOCKER_SOCKET_GID}" '$3 == gid { print $1; exit }' /etc/group)"
+  if [ -z "${DOCKER_GROUP}" ]; then
+    DOCKER_GROUP="docker"
+    if awk -F: -v name="${DOCKER_GROUP}" '$1 == name { found = 1 } END { exit !found }' /etc/group; then
+      DOCKER_GROUP="docker-${DOCKER_SOCKET_GID}"
+    fi
+    echo "${DOCKER_GROUP}:x:${DOCKER_SOCKET_GID}:" >> /etc/group
+  fi
+  add_user_to_group "${DOCKER_GROUP}" "${USER}"
+fi
+
 for FOLDER in /data/gitea/conf /data/gitea/log /data/git /data/ssh; do
     mkdir -p ${FOLDER}
 done

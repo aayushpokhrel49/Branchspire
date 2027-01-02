@@ -58,6 +58,8 @@ RUN apk --no-cache upgrade && apk --no-cache add \
     bash \
     ca-certificates \
     curl \
+    docker-cli \
+    docker-cli-buildx \
     gettext \
     git \
     linux-pam \

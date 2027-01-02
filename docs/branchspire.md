@@ -156,8 +156,7 @@ from the server's OS. On Linux the defaults are `ubuntu-latest`,
 `ubuntu-24.04`, `ubuntu-22.04`, `linux`, `self-hosted` and the CPU
 architecture label (for example `X64`). A job is picked up when every label
 in its `runs-on` is advertised here. Steps run as processes of the BranchSpire
-service account — no Docker, no separate registration, no runner process to
-manage.
+service account — no separate runner process or container sandbox is required.
 
 - Configuration: `[actions] EMBEDDED_RUNNER = true` (default). Set to
   `false` and restart to disable.
@@ -166,9 +165,19 @@ manage.
   execute directly on the server, not in a matching container.
 - Host tools: `git` and `node` (Node.js 20+) must be in `PATH` for
   JavaScript actions such as `actions/checkout@v4`. The Docker image includes
-  Node.js. Docker-based steps need a Docker CLI and daemon socket on the host;
-  container deployments such as Fly do not provide one, so use an external
-  Docker runner for image builds.
+  Node.js, Docker CLI and Buildx.
+- Docker workflow steps need access to a Docker daemon. For the container
+  image, mount the host socket (`-v /var/run/docker.sock:/var/run/docker.sock`);
+  the entrypoint adds the service user to the socket's group automatically
+  (`DOCKER_GID` overrides detection). For a native service, add the service
+  account to the host's `docker` group. Set `DOCKER_HOST` to use a remote
+  daemon, or use an external runner where no daemon can be exposed (such as
+  Fly). Mounting the socket grants workflow steps host Docker access, so only
+  enable it for trusted repositories.
+- `.branchspire/workflows/container.yml` builds BranchSpire's multi-arch image
+  and pushes it to the instance's built-in container registry, while
+  `.github/workflows/container.yml` publishes to GHCR on GitHub. The workflow
+  installs QEMU via `docker/setup-qemu-action` for cross-platform builds.
 - The runner only activates when `CountRunners() == 0`. If you register an
   external runner (Docker, Kubernetes, remote), the embedded runner stays
   inactive — no conflict.

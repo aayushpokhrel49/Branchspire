@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	runner_client "gitea.dev/internal/runner/pkg/client"
@@ -119,11 +120,29 @@ func StartEmbeddedRunner() {
 		if _, err := exec.LookPath("node"); err != nil {
 			log.Warn("%s: Node.js was not found in PATH; JavaScript actions like actions/checkout@v4 will fail", embeddedRunnerName)
 		}
+		if _, err := exec.LookPath("docker"); err != nil {
+			log.Warn("%s: Docker CLI was not found in PATH; Docker-based workflow steps will fail", embeddedRunnerName)
+		} else if err := checkDockerDaemon(); err != nil {
+			log.Warn("%s: Docker daemon is not accessible; Docker-based workflow steps will fail: %v", embeddedRunnerName, err)
+		}
 		log.Info("%s started, jobs run in host exec mode with capacity %d", embeddedRunnerName, cfg.Runner.Capacity)
 
 		poller := runner_poll.New(cfg, cli, runner)
 		graceful.GetManager().RunWithCancel(&embeddedRunnerLifecycle{poller: poller})
 	}()
+}
+
+func checkDockerDaemon() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "docker", "info", "--format", "{{.ServerVersion}}").CombinedOutput()
+	if err == nil {
+		return nil
+	}
+	if msg := strings.TrimSpace(string(out)); msg != "" {
+		return errors.New(msg)
+	}
+	return err
 }
 
 // embeddedRunnerLifecycle lets the graceful manager stop the poller on
