@@ -166,7 +166,9 @@ manage.
   execute directly on the server, not in a matching container.
 - Host tools: `git` and `node` (Node.js 20+) must be in `PATH` for
   JavaScript actions such as `actions/checkout@v4`. The Docker image includes
-  Node.js.
+  Node.js. Docker-based steps need a Docker CLI and daemon socket on the host;
+  container deployments such as Fly do not provide one, so use an external
+  Docker runner for image builds.
 - The runner only activates when `CountRunners() == 0`. If you register an
   external runner (Docker, Kubernetes, remote), the embedded runner stays
   inactive — no conflict.
