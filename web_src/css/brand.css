@@ -273,6 +273,18 @@
   background: var(--color-hover);
 }
 
+.repository .repo-button-row .ui.primary.button {
+  border-color: var(--color-primary);
+  background: var(--color-primary);
+  color: var(--color-primary-contrast);
+}
+
+.repository .repo-button-row .ui.primary.button:hover {
+  border-color: var(--color-primary-hover);
+  background: var(--color-primary-hover);
+  color: var(--color-primary-contrast);
+}
+
 .repository .repo-button-row .repo-file-search-container .ui.input {
   height: 34px;
 }
